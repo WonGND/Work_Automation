@@ -7,7 +7,7 @@
 //   같은 설정을 환경변수로도: WL_PORT WL_DATA WL_TLS_CERT WL_TLS_KEY WL_HTTP_PORT WL_BEHIND_PROXY=1 WL_HTTPS_ONLY=1 WL_KEY_FILE
 import { openDb, q, q1, run, backup, getSetting, setSetting, notify, db } from "./db";
 import { importSeed, mergeSeed, ensureFixedRows } from "./seed";
-import { handle, HttpError, NET, setupNeeded, acctFiles } from "./api";
+import { handle, HttpError, NET, setupNeeded, acctFiles, revertTempRoles } from "./api";
 import { syncFolders } from "./share";
 import { initSecret, enc, isEnc, randCode } from "./secret";
 import { ensureSelfSigned } from "./selfsign";
@@ -22,7 +22,7 @@ import { GUIDE } from "./guide_img";
 import { FONT_CSS, FONTS } from "./fonts_kr";   // 0.7.2: Noto Sans KR (tools/mk_fonts.py 가 만듦)
 import { createHash } from "node:crypto";
 
-export const VERSION = "업무관리 0.8.2.1";
+export const VERSION = "업무관리 0.8.3";
 const args = process.argv.slice(2);
 const ENVK: Record<string, string> = { "--port": "WL_PORT", "--data": "WL_DATA", "--cert": "WL_TLS_CERT", "--key": "WL_TLS_KEY", "--http-port": "WL_HTTP_PORT", "--key-file": "WL_KEY_FILE", "--seed": "WL_SEED" };
 const arg = (k: string, d: string) => { const i = args.indexOf(k); if (i >= 0 && args[i + 1]) return args[i + 1]; const e = ENVK[k] && process.env[ENVK[k]]; return e || d; };
@@ -86,7 +86,7 @@ if (!q1("SELECT 1 FROM users LIMIT 1")) {
   }
 } else {
   // 기본 행 확인 (없으면 만들고, 0.2.0 이전 기본 행에 fixed_key를 붙임 · 있는 행은 그대로)
-  for (const u of q("SELECT id FROM users WHERE role<>'lead'")) await ensureFixedRows(u.id);
+  for (const u of q("SELECT id FROM users WHERE role NOT IN ('lead','exec')")) await ensureFixedRows(u.id);
   // 이미 쓰던 데이터: 새 seed.json 에 있는 새 사람(다른 파트)만 더함 (한 번만)
   const seedFile = [arg("--seed", ""), join(exeDir, "seed.json")].find(f => f && existsSync(f));
   if (seedFile) {
@@ -120,6 +120,9 @@ setInterval(dailyBackup, 30 * 60e3);
 // 미입력 알림: 근무일 아침 8시 이후 첫 확인 때 한 번 (10분마다 확인)
 const remind = () => { try { missReminder(); } catch (e) { console.error("미입력 알림 실패", e); } };
 remind(); setInterval(remind, 10 * 60e3);
+// 0.8.3: 임시 권한 끝난 계정 원래대로
+const tempRoles = async () => { try { const d = await revertTempRoles(); if (d.length) console.log("[임시 권한 끝]", d.join(", ")); } catch (e) { console.error("임시 권한 되돌리기 실패", e); } };
+tempRoles(); setInterval(tempRoles, 10 * 60e3);
 // 0.7.6: 이슈 폴더 맞추기 — 시작 10초 뒤 · 30분마다 (연결 안 돼 있으면 아무것도 안 함 · 손으로 옮긴 폴더도 다시 찾음)
 let lastSkip = "";
 const folders = async () => { try { const r = await syncFolders(null); const ch = r.results.filter(x => x.result !== "있음"); if (ch.length) console.log("[이슈 폴더]", ch.map(x => `${x.no} ${x.result}`).join(" · ")); if (!r.ok && r.why && r.why !== lastSkip) console.log("[이슈 폴더] 건너뜀:", r.why); lastSkip = r.ok ? "" : r.why; } catch (e) { console.error("이슈 폴더 맞추기 실패", e); } };
@@ -128,6 +131,7 @@ setTimeout(folders, 10e3); setInterval(folders, 30 * 60e3);
 const CSP = "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; frame-ancestors 'none'";
 // 버전이 바뀌면 모든 사람에게 알림 (우상단 🔔)
 const NOTES: Record<string, string> = {
+  "업무관리 0.8.3": "임원 권한 추가 (팀장과 같은 화면 · 관리 권한 + 임원 · 팀장끼리 업무를 바로 지정 · 임원 권한은 마스터만 줌 · 임원 계정은 마스터 · 임원만 고침) · 팀장 · 임원도 업무를 받을 수 있게 '받은 업무' 메뉴 (준 사람 · 목표일 · 진행률 · 완료 · 비고, 시간 입력 없음 · 업무로드 계산에 안 들어감) · 업무 지정 받는 사람에 '임원 · 팀장' 묶음 (팀장 · 임원 · 마스터만, PL은 지금처럼 요청으로) · 요청 받는 사람에 임원 추가 · 임시 권한 (관리 > 계정에서 권한을 바꾸고 '임시 끝' 날짜를 넣으면 그날 원래 권한으로 자동 복귀 · 본인 · 마스터에게 🔔) · 퇴사한 계정을 계정 목록에서 삭제 (퇴사일을 넣은 계정만 · 퇴사일까지의 기록은 업무로드 · 이슈에 그대로 남음 · 로그인 막힘 · 아래 '삭제한 계정'에서 되살리기)",
   "업무관리 0.8.2.1": "주간 · 월간 한 일 보기를 0.8.1 양식으로 되돌림 · 날짜를 누르면 뜨는 그날 한 일 창을 주간 한 일 보기와 같은 양식으로 (요약 · 이슈 / 업무 / 기본 행 구역 · 시간 많은 순 · 비중 막대 · 모델 칩 · 한 일)",
   "업무관리 0.8.2": "모든 창을 네 변 · 네 모서리 어디든 잡고 크기 조절 (창을 늘리면 한 일 칸도 같이 늘어남 · 창 종류마다 크기 기억 · 제목 더블클릭 = 기본 크기) · 업무 시간 입력 창(✎)과 모델별 나누기 창을 기본으로 크게, 화면 가운데에 · 주간 · 월간 한 일 보기를 그날 한 일 창과 같은 표 양식으로 (날짜마다 구분 · 업무 · 이슈 · 시간 · 한 일)",
   "업무관리 0.8.1": "모델별 나누기 창을 화면 가운데 창으로 (✎ 를 눌러도 같은 창 · 창에서 투입 시간도 고침 · 창은 늘 하나) · 저장이 안 되던 옛 창이 남아 같은 오류 알림이 계속 뜨던 문제 고침 · '+ 모델 추가'는 모델을 고르게 (공통 두 줄로 막히던 문제) · 칸 시간만 바꿔 나누기가 풀려도 한 일은 [모델] 표시로 남기고 다시 열면 모델 · 한 일을 이어받음 · 한 일만 적어 둔 날은 그 글을 나누기 첫 줄로 가져옴 · 업무 모델을 바꾸면 빠진 모델의 나누기를 풀기 전에 알림 · 나누기 검사에 걸리면 시간도 저장하지 않음 (예전에는 시간만 바뀌었음) · 폴더 바로 열기: 폴더만 열고 셸로 바로 넘겨 빠르게 · 설치 창 한글 안내가 깨지던 문제 고침 (다시 설치 필요)",
@@ -174,6 +178,7 @@ const NOTICE: [string, string[]][] = [
   ["업무관리 0.8.1", ["모델별 나누기 창이 화면 가운데에 뜨고, ✎ 를 눌러도 같은 창에서 시간 · 모델별 나누기를 고칠 수 있습니다", "나누기 창에서 오류 알림이 계속 뜨던 문제를 고쳤습니다", "폴더 바로 열기를 쓰는 분은 내 정보에서 한 번 더 설치해 주세요 (더 빨라짐)"]],
   ["업무관리 0.8.2", ["창 테두리 어디든 잡고 끌어 크기를 바꿀 수 있습니다", "✎ 를 누르면 뜨는 업무 시간 입력 창이 더 크게, 화면 가운데에 뜹니다"]],
   ["업무관리 0.8.2.1", ["날짜를 누르면 뜨는 그날 한 일 창이 주간 한 일 보기와 같은 양식으로 바뀌었습니다 (주간 한 일 보기는 그대로)"]],
+  ["업무관리 0.8.3", ["임원 권한이 생겼습니다 (팀장과 같은 화면 · 임원 · 팀장끼리 업무를 바로 지정)", "팀장 · 임원은 '받은 업무' 메뉴에서 지정받은 업무를 봅니다", "요청을 임원에게도 보낼 수 있습니다"]]
 ];
 {
   const last = getSetting("last_version", "");

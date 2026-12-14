@@ -13,7 +13,7 @@ PRAGMA journal_mode = WAL;
 PRAGMA foreign_keys = ON;
 CREATE TABLE IF NOT EXISTS users (
   id INTEGER PRIMARY KEY, login TEXT UNIQUE NOT NULL, name TEXT NOT NULL, title TEXT DEFAULT '',
-  part TEXT DEFAULT '', role TEXT NOT NULL CHECK (role IN ('member','pl','lead','master')),
+  part TEXT DEFAULT '', role TEXT NOT NULL CHECK (role IN ('member','pl','lead','exec','master')),
   pw TEXT NOT NULL, must_change INTEGER DEFAULT 1, active INTEGER DEFAULT 1, ord INTEGER DEFAULT 0,
   fails INTEGER DEFAULT 0, locked_until TEXT, created TEXT DEFAULT (datetime('now','localtime')));
 CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, user_id INTEGER NOT NULL, expires TEXT NOT NULL);
@@ -108,6 +108,28 @@ function addCol(table: string, col: string, def: string) {
   const cols = (db.query(`PRAGMA table_info(${table})`).all() as any[]).map(c => c.name);
   if (!cols.includes(col)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${def}`);
 }
+// 0.8.3: 임원(exec) — 예전 DB의 users 표는 권한 검사(CHECK)에 exec가 없어 표를 새로 만들어 그대로 옮긴다 (id · 모든 열 그대로, 옮기기 전 백업)
+function usersAllowExec() {
+  const sql = (db.query("SELECT sql FROM sqlite_master WHERE type='table' AND name='users'").get() as any)?.sql || "";
+  if (!sql || sql.includes("'exec'")) return;
+  const n0 = (db.query("SELECT COUNT(*) n FROM users").get() as any).n;
+  if (n0) backup("0.8.3_임원추가_전");
+  const cols = (db.query("PRAGMA table_info(users)").all() as any[]).map(c => `"${c.name}"`).join(",");
+  const newSql = sql.replace(/^CREATE TABLE\s+"?users"?/i, "CREATE TABLE users_083").replace("'lead','master'", "'lead','exec','master'");
+  if (!newSql.startsWith("CREATE TABLE users_083") || !newSql.includes("'exec'")) throw new Error("users 표 바꾸기 실패: 구조가 예상과 다릅니다 (데이터는 그대로)");
+  db.exec("PRAGMA foreign_keys=OFF");
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    db.exec(newSql);
+    db.exec(`INSERT INTO users_083(${cols}) SELECT ${cols} FROM users`);
+    const n1 = (db.query("SELECT COUNT(*) n FROM users_083").get() as any).n;
+    if (n1 !== n0) throw new Error(`users 옮기기 건수 불일치 ${n0} → ${n1}`);
+    db.exec("DROP TABLE users");
+    db.exec("ALTER TABLE users_083 RENAME TO users");
+    db.exec("COMMIT");
+  } catch (e) { try { db.exec("ROLLBACK"); } catch {} throw e; }
+  finally { db.exec("PRAGMA foreign_keys=ON"); }
+}
 function migrate() {
   addCol("tasks", "assigned_by", "INTEGER");          // PL이 지정해서 내려준 업무 (지정한 사람)
   addCol("tasks", "assign_group", "TEXT DEFAULT ''"); // 여러 명에게 한 번에 지정한 묶음
@@ -138,6 +160,12 @@ function migrate() {
   addCol("tasks", "summary", "TEXT DEFAULT ''");
   addCol("tasks", "flag", "INTEGER DEFAULT 0");
   addCol("issue_members", "flag", "INTEGER DEFAULT 0");
+  // 0.8.3: 임원 · 임시 권한(돌아갈 권한 · 돌아가는 날) · 계정 목록에서 삭제(기록은 남음)
+  usersAllowExec();
+  addCol("users", "role_back", "TEXT DEFAULT ''");
+  addCol("users", "role_until", "TEXT DEFAULT ''");
+  addCol("users", "removed", "INTEGER DEFAULT 0");
+  addCol("users", "removed_at", "TEXT DEFAULT ''");
   db.exec(`CREATE TABLE IF NOT EXISTS notices (id INTEGER PRIMARY KEY, kind TEXT DEFAULT '공지', from_id INTEGER, title TEXT, body TEXT DEFAULT '', target TEXT DEFAULT '{}', target_label TEXT DEFAULT '',
       status TEXT DEFAULT 'sent', version TEXT DEFAULT '', created TEXT DEFAULT (datetime('now','localtime')), sent_at TEXT);
     CREATE TABLE IF NOT EXISTS notice_recv (notice_id INTEGER NOT NULL, user_id INTEGER NOT NULL, PRIMARY KEY (notice_id, user_id));`);

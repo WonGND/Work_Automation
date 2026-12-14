@@ -52,7 +52,8 @@ function modelMulti(list, ids, { disabled } = {}) {
 }
 const taskModelIds = t => { try { const a = JSON.parse(t.models || "[]"); if (Array.isArray(a) && a.length > 1) return a.map(Number); } catch {} return t.model_id ? [t.model_id] : []; };
 const badge = (cls, txt) => (txt ? h("span", { class: "badge " + (cls || "") }, txt) : "");
-const roleKo = { member: "팀원", pl: "PL", lead: "팀장", master: "마스터" };
+const roleKo = { member: "팀원", pl: "PL", lead: "팀장", exec: "임원", master: "마스터" };
+const isLeadRole = r => r === "lead" || r === "exec";   // 0.8.3: 팀장 · 임원 (개인 업무 화면 없음 · 받은 업무)
 function sel(options, value, attrs = {}) {
   return h("select", attrs, options.map(o => { const [v, t] = Array.isArray(o) ? o : [o, o]; return h("option", { value: v, selected: String(v) === String(value ?? "") }, t); }));
 }
@@ -201,7 +202,7 @@ function searchSel(options, value, attrs = {}) {
   Object.defineProperty(wrap, "value", { get() { return cur; }, set(v) { cur = opts.some(o => o.v === String(v ?? "")) ? String(v ?? "") : cur; inp.value = label(cur); } });
   return wrap;
 }
-const assignable = () => M.users.filter(u => u.active && !u.gone && u.role !== "lead");
+const assignable = () => M.users.filter(u => u.active && !u.gone && !isLeadRole(u.role));
 const isPLUser = id => M.users.find(u => u.id === id)?.role === "pl";
 // 이름 "홍길동 책임" → 이름은 줄바꿈 없이, 직급은 작게
 const nameTag = full => { if (!full) return ""; const [n, ...r] = String(full).split(" "); return h("span", { class: "nm" }, h("b", {}, n), r.length ? h("small", {}, " " + r.join(" ")) : ""); };
@@ -464,13 +465,14 @@ document.addEventListener("visibilitychange", () => { if (!document.hidden) poll
 function buildNav() {
   const P = M.perms, items = [];
   if (P.sheet) items.push(["#/me", "내 업무"], ["#/myissues", "내 이슈"]);
+  else if (P.admin) items.push(["#/recv", "받은 업무"]);   // 0.8.3: 팀장 · 임원
   if (P.pl) items.push(["#/part", "우리 파트 이슈"]);
   if (P.assign) items.push(["#/assign", "업무 지정"]);
   if (P.admin) items.push(["#/dash", "업무로드"], ["#/registry", "이슈 정리"], ["#/people", "사람별"]);
   if (P.std) items.push(["#/master", "기준정보"]);
   if (P.admin) items.push(["#/admin", "관리"]);
   items.push(["#/notices", "공지"], ["#/requests", "요청"]);
-  const dot = { "#/me": M.dots?.me, "#/myissues": M.dots?.myissues };
+  const dot = { "#/me": M.dots?.me, "#/recv": M.dots?.me, "#/myissues": M.dots?.myissues };
   $("#nav").replaceChildren(...items.map(([href, t]) => h("a", { href }, t, href === "#/requests" && M.reqPending ? h("span", { class: "nbadge" }, M.reqPending) : "", dot[href] ? h("i", { class: "ndot", title: "새로 지정됐거나 바뀐 것이 있습니다" }) : "")));
   for (const a of document.querySelectorAll("nav a")) a.classList.toggle("on", (location.hash || "").startsWith(a.getAttribute("href")));
 }
@@ -544,6 +546,8 @@ async function route() {
     if (M.user.must_change && hs !== "#/pw") { location.hash = "#/pw"; return; }
     let m;
     if (hs === "#/pw") return pagePw();
+    if (hs === "#/me" && !M.perms.sheet) { location.hash = "#/recv"; return; }   // 0.8.3: 팀장 · 임원 알림 링크
+    if (hs === "#/recv") return pageRecv();
     if (hs === "#/me") return pageMe(M.user.id, false);
     if (hs === "#/myissues") return pageMyIssues();
     if (hs === "#/part") return pageIssues("part");
@@ -1516,7 +1520,7 @@ function promptBox(title, ph) {
 function requestModal(toId) {
   const T = M.reqTargets || [];
   if (!T.length) return toast("요청을 보낼 사람이 없습니다", true);
-  const rk = { pl: "PL", master: "마스터", lead: "팀장" };
+  const rk = { pl: "PL", master: "마스터", lead: "팀장", exec: "임원" };
   let pick = toId || T[0].id;
   const btns = h("div", { class: "seg req-to" });
   const draw = () => btns.replaceChildren(...T.map(u => h("button", { type: "button", class: u.id === pick ? "on" : "", onclick: () => { pick = u.id; draw(); } }, `${rk[u.role]} · ${u.name.split(" ")[0]}`)));
@@ -1594,23 +1598,44 @@ async function pageRequests() {
     done.length ? foldable("req-done-" + box, `완료 (${done.length})`, done.map(card), false) : "");
 }
 
+// ── 0.8.3: 받은 업무 (팀장 · 임원) — 임원 · 팀장 · 마스터가 지정한 업무 · 시간 입력 없음 ──
+async function pageRecv() {
+  const list = await api("GET", "/api/recv");
+  dotSeen("me");
+  const fin = t => t.done || t.progress === 100;
+  const open = list.filter(t => !fin(t)), done = list.filter(fin).sort((a, b) => String(b.done || "").localeCompare(String(a.done || "")));
+  const row = t => h("tr", { class: "click", onclick: async () => { if (t.flag) { try { await api("POST", "/api/dots/clear", { type: "task", id: t.id }); } catch {} } taskModal(t, false, pageRecv); } },
+    h("td", {}, t.flag ? h("i", { class: "ndot", title: "새로 지정됐거나 바뀐 업무" }) : "", h("b", {}, t.title), t.summary ? h("div", { class: "small muted" }, t.summary) : ""),
+    h("td", {}, nameTag(t.assigned_name)), h("td", { class: "small" }, (t.models ? JSON.parse(t.models || "[]").map(modelName).join(" · ") : modelName(t.model_id)) || "공통"),
+    h("td", { class: "c" }, t.target || "-"), h("td", { style: "width:120px" }, h("div", { class: "row" }, (t.progress ?? 0) + "%", h("div", { class: "bar" }, h("i", { style: `width:${t.progress || 0}%` })))),
+    h("td", {}, fin(t) ? badge("done", `완료 ${t.done || ""}`.trim()) : badge(t.sched.cls, t.sched.text)), h("td", { class: "small muted pre" }, (t.note || "").slice(0, 80)));
+  const tbl = ts => h("div", { class: "tbl" }, h("table", {}, h("thead", {}, h("tr", {}, ["업무", "준 사람", "모델", "목표일", "진행률", "상태", "비고"].map(x => h("th", {}, x)))), h("tbody", {}, ts.map(row))));
+  app().replaceChildren(h("h1", {}, "받은 업무", h("span", { class: "sub" }, "임원 · 팀장 · 마스터가 지정한 업무 · 누르면 진행률 · 완료일 · 비고를 고칩니다 (시간 입력 없음 · 업무로드 계산에 들어가지 않음)")),
+    open.length ? tbl(open) : h("div", { class: "card muted" }, "진행 중인 받은 업무가 없습니다."),
+    done.length ? foldable("recv-done", `완료한 받은 업무 (${done.length})`, tbl(done), false) : "");
+}
+
 // ── 업무 지정 (PL → 팀원 통상 업무) ──
 async function pageAssign() {
   const [list, given] = await Promise.all([api("GET", "/api/assign"), M.perms.pl ? api("GET", "/api/assign/given").catch(() => []) : []]);
   // 0.7.2: PL도 다른 파트 사람에게 지정 가능 (받는 사람 파트의 PL에게 🔔 알림) — 내 파트를 먼저 보여 줌
   const part = M.perms.admin ? "" : M.perms.plPart;
   const pOrd = p => (part && p === part ? -1 : M.parts.indexOf(p) < 0 ? 99 : M.parts.indexOf(p));
-  const people = M.users.filter(u => u.active && !u.gone && u.role !== "lead").sort((a, b) => pOrd(a.part) - pOrd(b.part));
+  const people = M.users.filter(u => u.active && !u.gone && !isLeadRole(u.role)).sort((a, b) => pOrd(a.part) - pOrd(b.part));
+  // 0.8.3: 임원 · 팀장에게는 임원 · 팀장 · 마스터만 바로 지정 (받는 사람의 '받은 업무'에 생김)
+  const lead2 = M.perms.admin ? M.users.filter(u => u.active && !u.gone && isLeadRole(u.role) && u.id !== M.user.id).sort((a, b) => (a.role === "exec" ? 0 : 1) - (b.role === "exec" ? 0 : 1) || a.ord - b.ord) : [];
   const title = h("input", { class: "inp", placeholder: "업무명 (예: B모델 EMC 대책 회로 검토)" });
   const model = modelMulti(modelsFor(""), []);   // 0.8.0: 모델 여러 개
   const st = dateInput(M.today), tg = dateInput("");
   const imp = sel(["", "상", "중", "하"], "", { class: "inp" }), cat = searchSel([["", "-"], ...M.categories.map(c => [c.name, c.name])], "");
   const summary = h("input", { class: "inp", maxLength: 200, placeholder: "간략한 요약 (받는 사람 팝업에 업무명 · 목표일과 함께 보임)" });
   const note = h("textarea", { class: "inp", rows: 3, placeholder: "할 일 · 참고 내용 (받는 사람 업무의 비고에 들어감)" });
-  const checks = people.map(u => ({ u, el: h("input", { type: "checkbox" }) }));
+  const checks = [...lead2, ...people].map(u => ({ u, el: h("input", { type: "checkbox" }) }));
+  const grps = [...(lead2.length ? [["임원 · 팀장", lead2, h("small", { class: "muted" }, " · 받는 사람의 '받은 업무'에 생김")]] : []),
+    ...[...new Set(people.map(u => u.part))].map(pt => [pt || "파트 없음", people.filter(u => u.part === pt), part && pt !== part ? h("small", { class: "muted" }, " · 다른 파트 (그 파트 PL에게 알림)") : ""])];
   const form = h("div", { class: "card" }, h("div", { class: "form" }, ...field("업무명", title), ...field("요약", summary), ...field("모델", model), ...field("시작일", st), ...field("목표 마감일", tg), ...field("중요도", imp), ...field("업무 분류", cat), ...field("할 일 · 비고", note),
-    ...field("받는 사람", h("div", {}, [...new Set(people.map(u => u.part))].map(pt => h("div", { class: "pick-grp" }, h("span", { class: "pick-pt" }, pt || "파트 없음", part && pt !== part ? h("small", { class: "muted" }, " · 다른 파트 (그 파트 PL에게 알림)") : ""),
-      h("div", { class: "picks" }, checks.filter(c => c.u.part === pt).map(c => h("label", { class: "pick" }, c.el, " ", c.u.name)))))))),
+    ...field("받는 사람", h("div", {}, grps.map(([lb, us, nt]) => h("div", { class: "pick-grp" }, h("span", { class: "pick-pt" }, lb, nt),
+      h("div", { class: "picks" }, checks.filter(c => us.includes(c.u)).map(c => h("label", { class: "pick" }, c.el, " ", c.u.name, isLeadRole(c.u.role) ? h("small", { class: "muted" }, ` (${roleKo[c.u.role]})`) : "")))))))),
     h("div", { class: "row", style: "margin-top:12px" }, h("button", { class: "btn pri", onclick: async () => {
       const ids = checks.filter(c => c.el.checked).map(c => c.u.id);
       try { const r = await api("POST", "/api/assign", { user_ids: ids, title: title.value, models: model.value, start: st.value, target: tg.value, importance: imp.value, category: cat.value, note: note.value, summary: summary.value });
@@ -1707,7 +1732,7 @@ async function pageSummary() {
 // ── 사람별 ──
 async function pagePeople(uid) {
   if (uid) return pageMe(uid, M.user.id !== uid);
-  const list = M.users.filter(u => u.role !== "lead" && u.active && !u.gone);
+  const list = M.users.filter(u => !isLeadRole(u.role) && u.active && !u.gone);
   const parts = [...M.parts.filter(p => list.some(u => u.part === p)), ...(list.some(u => !M.parts.includes(u.part)) ? [""] : [])];
   const card = u => h("a", { class: "card person", href: `#/people/${u.id}` }, h("b", {}, u.name), h("div", { class: "muted small" }, roleKo[u.role] + (u.joined && u.joined > M.today ? ` · ${u.joined} 입사` : "")));
   app().replaceChildren(h("h1", {}, "사람별", h("span", { class: "sub" }, `${list.length}명`)),
@@ -1813,7 +1838,7 @@ async function pageMaster() {
   }
   if (tab === "l") {
     const list = await api("GET", "/api/master/leaves");
-    const u = sel(M.users.filter(x => x.role !== "lead").map(x => [x.id, x.name])), s = dateInput(""), e = dateInput("");
+    const u = sel(M.users.filter(x => !isLeadRole(x.role) && !x.removed).map(x => [x.id, x.name])), s = dateInput(""), e = dateInput("");
     body.append(h("div", { class: "help" }, "휴직 기간은 기준 시간 0 · 미입력에서 빠집니다. 복직일 = 다시 출근하는 첫날 (비우면 휴직 중)."),
       h("div", { class: "row", style: "margin-bottom:8px" }, u, s, e, h("button", { class: "btn pri", onclick: async () => { try { await api("POST", "/api/master/leaves", { user_id: Number(u.value), start: s.value, end: e.value }); pageMaster(); } catch (er) { toast(er.message, true); } } }, "추가")),
       h("div", { class: "tbl", style: "max-width:640px" }, h("table", {}, h("thead", {}, h("tr", {}, ["이름", "시작일", "복직일", ""].map(x => h("th", {}, x)))), h("tbody", {}, list.map(x => {
@@ -1965,23 +1990,36 @@ async function pageAdmin() {
       h("button", { class: "btn sm danger", onclick: async () => { if (!(await confirmBox("계정표 파일을 지웁니다. (아직 로그인 안 한 사람은 '비밀번호 초기화'로 새로 받으면 됩니다)"))) return; const r = await api("DELETE", "/api/admin/acctfiles"); toast(`${r.deleted.length}개 지웠습니다`); M.acctFiles = 0; pageAdmin(); } }, "지금 지우기")));
     const noPw = M.users.filter(u => u.active && !u.has_pw).length;
     if (noPw) body.append(h("div", { class: "help" }, `처음 비밀번호가 아직 없는 계정 ${noPw}개 → '처음 비밀번호 만들기'를 눌러 나온 비밀번호를 본인에게 전달하세요.`));
-    const rows = M.users.map(u => {
-      const role = sel([["member", "팀원"], ["pl", "PL"], ["lead", "팀장"], ["master", "마스터"]], u.role, { class: "mini-in" });
+    const ROLE_OPT = [["member", "팀원"], ["pl", "PL"], ["lead", "팀장"], ["exec", "임원"], ["master", "마스터"]];
+    const rows = M.users.filter(u => !u.removed).map(u => {
+      const role = sel(ROLE_OPT, u.role, { class: "mini-in" });
+      const until = dateInput(u.role_until || "");   // 0.8.3: 임시 권한 끝나는 날 (그날 원래 권한으로)
+      const tmpTag = u.role_back ? h("div", { class: "small muted" }, `임시 · ${u.role_until}에 ${roleKo[u.role_back]}(으)로`) : "";
       const part = sel(["", ...M.parts], u.part, { class: "mini-in" }); const title = h("input", { class: "mini-in", value: u.title || "", style: "width:70px" });
       const name = h("input", { class: "mini-in", value: u.name, style: "width:110px" });
       const act = h("input", { type: "checkbox", checked: !!u.active });
       const email = h("input", { class: "mini-in", value: u.email || "", style: "width:190px", placeholder: "회사 메일" });
       const joined = dateInput(u.joined || ""), left = dateInput(u.left_on || "");
-      return h("tr", { class: u.gone ? "muted" : "" }, h("td", {}, u.login, u.gone ? [" ", badge("done", "퇴사")] : !u.has_pw ? [" ", badge("warn", "비밀번호 없음")] : u.must_change ? [" ", badge("", "처음 로그인 전")] : ""), h("td", {}, name), h("td", {}, title), h("td", {}, part), h("td", {}, role), h("td", {}, email), h("td", {}, joined), h("td", {}, left), h("td", { class: "c" }, act),
+      return h("tr", { class: u.gone ? "muted" : "" }, h("td", {}, u.login, u.gone ? [" ", badge("done", "퇴사")] : !u.has_pw ? [" ", badge("warn", "비밀번호 없음")] : u.must_change ? [" ", badge("", "처음 로그인 전")] : ""), h("td", {}, name), h("td", {}, title), h("td", {}, part), h("td", {}, role, tmpTag), h("td", { title: "권한을 바꾸고 날짜를 넣으면 그날 원래 권한으로 자동으로 돌아갑니다 (비우면 지금 권한 그대로)" }, until), h("td", {}, email), h("td", {}, joined), h("td", {}, left), h("td", { class: "c" }, act),
         h("td", { class: "nowrap" }, h("button", { class: "btn sm", onclick: async () => { try {
           if (left.value && left.value !== (u.left_on || "") && !(await confirmBox(`${u.name}: 퇴사일 ${left.value}\n다음 날부터 로그인이 막히고 업무로드 · 사람별 · 담당 고르기 목록에서 빠집니다. 입력한 기록은 그대로 남습니다.`))) return;
-          await api("PUT", `/api/admin/users/${u.id}`, { name: name.value, title: title.value, part: part.value, role: role.value, active: act.checked, email: email.value.trim(), joined: joined.value, left_on: left.value }); toast("저장했습니다"); M = await api("GET", "/api/meta"); pageAdmin(); } catch (e) { toast(e.message, true); } } }, "저장"), " ",
-          h("button", { class: "btn sm", onclick: async () => { if (u.has_pw && !(await confirmBox(`${u.name} 비밀번호를 초기화할까요?`))) return; try { const r = await api("POST", `/api/admin/users/${u.id}/reset`, {}); showTemp(u.name, r.temp); pageAdmin(); } catch (e) { toast(e.message, true); } } }, u.has_pw ? "비밀번호 초기화" : "처음 비밀번호 만들기")));
+          await api("PUT", `/api/admin/users/${u.id}`, { name: name.value, title: title.value, part: part.value, role: role.value, role_until: until.value, active: act.checked, email: email.value.trim(), joined: joined.value, left_on: left.value }); toast("저장했습니다"); M = await api("GET", "/api/meta"); pageAdmin(); } catch (e) { toast(e.message, true); } } }, "저장"), " ",
+          h("button", { class: "btn sm", onclick: async () => { if (u.has_pw && !(await confirmBox(`${u.name} 비밀번호를 초기화할까요?`))) return; try { const r = await api("POST", `/api/admin/users/${u.id}/reset`, {}); showTemp(u.name, r.temp); pageAdmin(); } catch (e) { toast(e.message, true); } } }, u.has_pw ? "비밀번호 초기화" : "처음 비밀번호 만들기"),
+          u.left_on && u.left_on <= M.today && u.id !== M.user.id ? [" ", h("button", { class: "btn sm danger", title: "계정 목록에서 지웁니다 (퇴사일까지의 기록은 남음)", onclick: async () => {
+            if (!(await confirmBox(`${u.name} (${u.login}) 계정을 목록에서 지웁니다.\n퇴사일 ${u.left_on}까지의 업무 · 시간 · 이슈 기록은 업무로드 · 이슈에 그대로 남고, 이 계정으로는 로그인할 수 없습니다.\n(아래 '삭제한 계정'에서 되살릴 수 있습니다)`))) return;
+            try { await api("POST", `/api/admin/users/${u.id}/remove`, { removed: true }); toast("지웠습니다"); M = await api("GET", "/api/meta"); pageAdmin(); } catch (e) { toast(e.message, true); } } }, "삭제")] : ""));
     });
-    const nl = h("input", { class: "inp", style: "width:150px", placeholder: "아이디 (예: 홍길동)" }), nn = h("input", { class: "inp", style: "width:180px", placeholder: "이름 (예: 홍길동 선임)" }), nt = h("input", { class: "inp", style: "width:90px", placeholder: "직급" }), np = sel(["", ...M.parts], ""), nr = sel([["member", "팀원"], ["pl", "PL"], ["lead", "팀장"], ["master", "마스터"]], "member"), nj = dateInput(M.today);
-    body.append(h("div", { class: "tbl" }, h("table", {}, h("thead", {}, h("tr", {}, ["아이디", "이름", "직급", "파트", "권한", "회사 메일", "입사일", "퇴사일", "사용", ""].map(x => h("th", {}, x)))), h("tbody", {}, rows))),
+    // 0.8.3: 목록에서 지운 계정 (기록은 남음) — 접어 둠 · 되살리기
+    const removed = M.users.filter(u => u.removed);
+    const removedBox = removed.length ? foldable("acct-removed", `삭제한 계정 (${removed.length})`, h("div", { class: "tbl", style: "max-width:720px" }, h("table", {}, h("thead", {}, h("tr", {}, ["아이디", "이름", "퇴사일", "삭제한 때", ""].map(x => h("th", {}, x)))),
+      h("tbody", {}, removed.map(u => h("tr", { class: "muted" }, h("td", {}, u.login), h("td", {}, u.name), h("td", {}, u.left_on || ""), h("td", { class: "small" }, u.removed_at || ""),
+        h("td", {}, h("button", { class: "btn sm", onclick: async () => { try { await api("POST", `/api/admin/users/${u.id}/remove`, { removed: false }); toast("되살렸습니다 (퇴사 상태 그대로)"); M = await api("GET", "/api/meta"); pageAdmin(); } catch (e) { toast(e.message, true); } } }, "되살리기"))))))), false) : "";
+    const nl = h("input", { class: "inp", style: "width:150px", placeholder: "아이디 (예: 홍길동)" }), nn = h("input", { class: "inp", style: "width:180px", placeholder: "이름 (예: 홍길동 선임)" }), nt = h("input", { class: "inp", style: "width:90px", placeholder: "직급" }), np = sel(["", ...M.parts], ""), nr = sel(ROLE_OPT, "member"), nj = dateInput(M.today);
+    body.append(h("div", { class: "tbl" }, h("table", {}, h("thead", {}, h("tr", {}, ["아이디", "이름", "직급", "파트", "권한", "임시 끝", "회사 메일", "입사일", "퇴사일", "사용", ""].map(x => h("th", {}, x)))), h("tbody", {}, rows))), removedBox,
       h("h2", {}, "계정 추가 (입사)"), h("div", { class: "row" }, nl, nn, nt, np, nr, h("span", { class: "muted small" }, "입사일"), nj, h("button", { class: "btn pri", onclick: async () => { try { const r = await api("POST", "/api/admin/users", { login: nl.value, name: nn.value, title: nt.value, part: np.value, role: nr.value, joined: nj.value }); showTemp(nn.value, r.temp); M = await api("GET", "/api/meta"); pageAdmin(); } catch (e) { toast(e.message, true); } } }, "추가")),
-      h("div", { class: "help" }, "PL = 그 파트 모델의 이슈를 등록 · 관리 · 업무 지정 · 팀장 = 모든 화면 (개인 업무 화면 없음) · 마스터 = 팀장과 같은 권한 + 본인 업무 화면 (마스터는 여러 명 가능 · 마스터만 다른 사람에게 줄 수 있음).",
+      h("div", { class: "help" }, "PL = 그 파트 모델의 이슈를 등록 · 관리 · 업무 지정 · 팀장 = 모든 화면 (개인 업무 화면 없음 · 받은 업무) · 임원 = 팀장과 같음 + 임원 · 팀장끼리 업무 지정 (임원 권한은 마스터만 줌 · 임원 계정은 마스터 · 임원만 고침) · 마스터 = 팀장과 같은 권한 + 본인 업무 화면 (마스터는 여러 명 가능 · 마스터만 다른 사람에게 줄 수 있음).",
+        h("br"), "임시 권한: 권한을 바꾸고 '임시 끝'에 날짜를 넣어 저장하면 그날 원래 권한으로 자동으로 돌아갑니다 (본인 · 마스터에게 🔔). 날짜를 비우고 저장하면 지금 권한으로 굳습니다.",
+        h("br"), "삭제: 퇴사일이 오늘이거나 지난 계정만 [삭제]가 보입니다. 목록에서만 빠지고, 퇴사일까지의 기록은 업무로드 · 이슈에 그대로 남습니다.",
         h("br"), "입사: 계정 추가 때 입사일을 넣으면 그 전 날짜는 기준 시간 · 미입력에서 빠집니다. 퇴사: 퇴사일을 넣고 저장하면 다음 날부터 로그인이 막히고 업무로드 · 사람별 · 담당 고르기 목록에서 빠집니다 (퇴사 전 기간을 고르면 그 기간 집계에는 들어감 · 기록은 그대로)."));
   }
   if (tab === "b") {

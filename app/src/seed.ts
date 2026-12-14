@@ -100,7 +100,7 @@ export async function importSeed(seed: any): Promise<string> {
     setSetting("issue_seq", seq);
   });
   tx2();
-  for (const u of q("SELECT id FROM users WHERE role<>'lead'")) await ensureFixedRows(u.id);
+  for (const u of q("SELECT id FROM users WHERE role NOT IN ('lead','exec')")) await ensureFixedRows(u.id);
   audit(null, "처음 데이터 가져오기", seed.source, { people: seed.people.length, tasks: seed.tasks.length, issues: seed.issues.length, warnings: seed.warnings, notes: lines });
   return [...seed.warnings, ...lines].join("\n");
 }
@@ -331,7 +331,7 @@ export async function importWork(seed: any, from: string, to: string, dry = fals
   try { await runTx(work); }
   catch (e) { if (!(e instanceof DryRun)) throw e; }
   if (!dry) {
-    for (const u of q("SELECT id FROM users WHERE role<>'lead'")) await ensureFixedRows(u.id);
+    for (const u of q("SELECT id FROM users WHERE role NOT IN ('lead','exec')")) await ensureFixedRows(u.id);
     audit(null, "엑셀 가져오기", seed.source, { from, to, ...R, skipped: R.skipped.slice(0, 50) });
   }
   return R;

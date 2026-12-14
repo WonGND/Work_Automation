@@ -17,11 +17,16 @@ const err = (s: number, m: string) => { throw new HttpError(s, m); };
 const NOPERM = "입력 권한이 없습니다";
 
 export type User = { id: number; login: string; name: string; title: string; part: string; role: string; must_change: number; active: number };
-const isAdmin = (u: User) => u.role === "lead" || u.role === "master";
+// 0.8.3: 임원(exec) = 팀장 권한 + 위아래 업무 지정 (임원 · 팀장끼리)
+export const LEADS = ["lead", "exec"];
+const ROLES = ["member", "pl", "lead", "exec", "master"];
+export const ROLE_KO: Record<string, string> = { member: "팀원", pl: "PL", lead: "팀장", exec: "임원", master: "마스터" };
+const isLeadish = (u: any) => LEADS.includes(u?.role);
+const isAdmin = (u: User) => isLeadish(u) || u.role === "master";
 // 퇴사: 퇴사일 다음 날부터 (기록은 남음)
-const gone = (u: any) => !!u?.left_on && u.left_on < today();
-const ALIVE = () => `(IFNULL(left_on,'')='' OR left_on>='${today()}')`;
-const hasSheet = (u: User) => u.role !== "lead";   // 팀장 계정은 개인 업무 화면 없음
+const gone = (u: any) => !!u?.removed || (!!u?.left_on && u.left_on < today());   // 0.8.3: 목록에서 삭제한 계정도
+const ALIVE = () => `(IFNULL(left_on,'')='' OR left_on>='${today()}') AND IFNULL(removed,0)=0`;
+const hasSheet = (u: User) => !isLeadish(u);   // 팀장 · 임원 계정은 개인 업무 화면 없음 (받은 업무만)
 const isPL = (u: User) => u.role === "pl";
 const plPart = (u: User) => (isPL(u) ? u.part : "");
 
@@ -56,7 +61,7 @@ export function currentUser(req: Request): User | null {
   const t = cookieOf(req, "wl_sid"); if (!t) return null;
   const s = q1("SELECT user_id, expires FROM sessions WHERE token=?", t);
   if (!s || s.expires < new Date().toISOString()) return null;
-  const u = q1<User>("SELECT id,login,name,title,part,role,must_change,active,left_on FROM users WHERE id=?", s.user_id);
+  const u = q1<User>("SELECT id,login,name,title,part,role,must_change,active,left_on,removed FROM users WHERE id=?", s.user_id);
   if (!u || !u.active || gone(u)) return null;
   run("UPDATE sessions SET expires=? WHERE token=?", new Date(Date.now() + 12 * 3600e3).toISOString(), t);
   return u;
@@ -64,7 +69,7 @@ export function currentUser(req: Request): User | null {
 
 // ── 공통 데이터 ──
 function meta(u: User) {
-  const users = q(`SELECT id,login,name,title,part,role,active,ord,joined,left_on${isAdmin(u) ? ",email, (pw<>'') has_pw, must_change" : ""} FROM users ORDER BY ord,id`).map((x: any) => ({ ...x, gone: gone(x) }));
+  const users = q(`SELECT id,login,name,title,part,role,active,ord,joined,left_on,IFNULL(removed,0) removed${isAdmin(u) ? ",email, (pw<>'') has_pw, must_change, role_back, role_until, removed_at" : ""} FROM users ORDER BY ord,id`).map((x: any) => ({ ...x, gone: gone(x) }));
   return {
     user: u, today: today(),
     perms: { admin: isAdmin(u), sheet: hasSheet(u), pl: isPL(u), plPart: plPart(u), master: u.role === "master", std: isAdmin(u) || isPL(u), assign: isAdmin(u) || isPL(u) },
@@ -181,18 +186,38 @@ function taskOut(t: any) {
   const notes = q1("SELECT COUNT(*) n FROM task_notes WHERE task_id=? AND text<>''", t.id)?.n || 0;
   return { ...t, total: h, assigned_name: by, notes, sched: t.kind === "통상" ? scheduleState(t.target, t.done, fin) : { cls: "", text: "" } };
 }
-// 요청을 보낼 수 있는 사람: 마스터 · 팀장 · 우리 파트 PL (나 제외)
+// 요청을 보낼 수 있는 사람: 마스터 · 팀장 · 임원 · 우리 파트 PL (나 제외)
 function reqTargets(me: User) {
-  return q(`SELECT * FROM users WHERE active=1 AND ${ALIVE()} AND id<>? AND (role IN ('master','lead') OR (role='pl' AND part=?)) ORDER BY CASE role WHEN 'pl' THEN 1 WHEN 'master' THEN 2 ELSE 3 END, ord`, me.id, me.part || "");
+  return q(`SELECT * FROM users WHERE active=1 AND ${ALIVE()} AND id<>? AND (role IN ('master','lead','exec') OR (role='pl' AND part=?)) ORDER BY CASE role WHEN 'pl' THEN 1 WHEN 'master' THEN 2 WHEN 'lead' THEN 3 ELSE 4 END, ord`, me.id, me.part || "");
 }
 function reqOut(r: any) {
   return { ...r, from_name: q1("SELECT name FROM users WHERE id=?", r.from_id)?.name || "", to_name: q1("SELECT name FROM users WHERE id=?", r.to_id)?.name || "", to_role: q1("SELECT role FROM users WHERE id=?", r.to_id)?.role || "" };
 }
-export function setupNeeded() { return !q1("SELECT 1 FROM users WHERE active=1 AND role IN ('master','lead') AND pw<>''"); }
+// 0.8.3: 임시 권한이 끝난 계정을 원래 권한으로 (서버 시작 · 10분마다) → 본인 · 마스터에게 🔔
+export async function revertTempRoles() {
+  const t = today(); const done: string[] = [];
+  for (const u of q("SELECT * FROM users WHERE IFNULL(role_until,'')<>'' AND role_until<=?", t)) {
+    const back = ROLES.includes(u.role_back) ? u.role_back : u.role;
+    run("UPDATE users SET role=?, role_back='', role_until='' WHERE id=?", back, u.id);
+    if (!LEADS.includes(back)) await ensureFixedRows(u.id);
+    audit(null, "임시 권한 끝", u.login, { 임시: ROLE_KO[u.role] || u.role, 원래: ROLE_KO[back] || back, 끝나는날: u.role_until });
+    if (!gone(u)) notify(u.id, "계정", `임시 권한(${ROLE_KO[u.role]})이 끝나 ${ROLE_KO[back]} 권한으로 돌아갔습니다`, "");
+    notify(q("SELECT id FROM users WHERE role='master' AND active=1 AND IFNULL(removed,0)=0 AND id<>?", u.id).map((x: any) => x.id), "계정", `${u.name}: 임시 권한(${ROLE_KO[u.role]})이 끝나 ${ROLE_KO[back]}(으)로 돌아갔습니다`, "#/admin");
+    done.push(u.login);
+  }
+  return done;
+}
+export function setupNeeded() { return !q1("SELECT 1 FROM users WHERE active=1 AND role IN ('master','lead','exec') AND pw<>''"); }
 // 업무를 고칠 수 있는 사람: 본인 · 마스터 · 그 업무를 지정해 준 PL
 function canEditTask(me: User, t: any) { return t.user_id === me.id || me.role === "master" || (t.assigned_by && t.assigned_by === me.id); }
 // PL이 업무를 지정할 수 있는 사람: 우리 파트 (팀장 · 마스터는 모두)
-function canAssignTo(me: User, u: any) { return u && u.active && !gone(u) && u.role !== "lead" && (isAdmin(me) || isPL(me)); }   // 0.7.2: PL은 다른 파트 사람에게도 지정
+function canAssignTo(me: User, u: any) {
+  if (!u || !u.active || gone(u)) return false;
+  if (isLeadish(u)) return isAdmin(me) && u.id !== me.id;   // 0.8.3: 임원 · 팀장에게는 임원 · 팀장 · 마스터만 바로 지정 (PL · 팀원은 요청으로)
+  return isAdmin(me) || isPL(me);
+}
+// 받는 사람 화면: 팀장 · 임원은 '받은 업무', 나머지는 '내 업무'
+const taskLink = (uid: number) => (isLeadish(q1("SELECT role FROM users WHERE id=?", uid)) ? "#/recv" : "#/me");   // 0.7.2: PL은 다른 파트 사람에게도 지정
 function checkTaskInput(b: any, isNew: boolean) {
   const out: any = {};
   if (isNew || "kind" in b) { if (!["통상", "기타", "휴가", "조퇴"].includes(b.kind)) err(400, "구분은 통상 · 기타 · 휴가 · 조퇴 중에서 고릅니다 (이슈는 PL이 등록)"); out.kind = b.kind; }
@@ -303,7 +328,7 @@ function setMembers(issueId: number, members: any[], confirmPl = false, ACT: Use
     if (roles.has(m.role)) err(400, `${m.role} 담당이 두 번 지정됐습니다`);
     const u = q1<User>("SELECT * FROM users WHERE id=?", Number(m.user_id)); if (!u || !u.active) err(400, "없는 사용자입니다");
     if (gone(u)) err(400, `${u!.name}: 퇴사한 사람은 담당이 될 수 없습니다`);
-    if (u!.role === "lead") err(400, `${u!.name}: 팀장 계정은 이슈 담당이 될 수 없습니다`);
+    if (isLeadish(u)) err(400, `${u!.name}: 팀장 · 임원 계정은 이슈 담당이 될 수 없습니다`);
     if (u!.role === "pl" && !confirmPl) err(409, `CONFIRM_PL:${m.role}이(가) PL입니다 (${u!.name}). 정말 입력하시겠습니까?`);
     if (usersSeen.has(u!.id)) err(400, `${u!.name} 이 두 번 지정됐습니다`);
     roles.add(m.role); usersSeen.add(u!.id);
@@ -329,7 +354,7 @@ function setMembers(issueId: number, members: any[], confirmPl = false, ACT: Use
 // ── 업무로드 ──
 function dashboard(from: string, to: string) {
   const c = ctx();
-  const users = q("SELECT * FROM users WHERE active=1 AND role<>'lead' AND (IFNULL(joined,'')='' OR joined<=?) AND (IFNULL(left_on,'')='' OR left_on>=?) ORDER BY ord,id", to, from);
+  const users = q("SELECT * FROM users WHERE active=1 AND role NOT IN ('lead','exec') AND (IFNULL(joined,'')='' OR joined<=?) AND (IFNULL(left_on,'')='' OR left_on>=?) ORDER BY ord,id", to, from);
   const people = users.map((u: any) => ({ ...personStats(c, u.id, from, to), name: u.name, part: u.part, role: u.role }));
   const agg = (list: any[]) => {
     const base = list.reduce((a, p) => a + p.base, 0), input = list.reduce((a, p) => a + p.input, 0), w = list.reduce((a, p) => a + p.weighted, 0);
@@ -383,7 +408,7 @@ export async function handle(req: Request, url: URL): Promise<Response> {
   if (p === "/api/login" && m === "POST") {
     const login = str(body.login, 50); const u = q1("SELECT * FROM users WHERE login=?", login);
     if (!u || !u.active) { await Bun.sleep(400); err(401, "아이디 또는 비밀번호가 맞지 않습니다"); }
-    if (gone(u)) { await Bun.sleep(400); err(403, "퇴사 처리된 계정입니다"); }
+    if (gone(u)) { await Bun.sleep(400); err(403, u.removed ? "삭제된 계정입니다" : "퇴사 처리된 계정입니다"); }
     if (u.locked_until && u.locked_until > new Date().toISOString()) err(429, "비밀번호를 여러 번 틀려 잠시 잠겼습니다. 1분 뒤 다시 시도하세요");
     if (!u.pw) { await Bun.sleep(400); err(403, "아직 비밀번호가 없는 계정입니다. 팀장 · 마스터에게 '비밀번호 초기화'를 요청해 처음 비밀번호를 받으세요."); }
     if (!(await Bun.password.verify(String(body.pw || ""), u.pw))) {
@@ -406,8 +431,8 @@ export async function handle(req: Request, url: URL): Promise<Response> {
     if (!setupNeeded()) err(403, "이미 처음 설정을 마쳤습니다");
     const code = str(body.code, 20); const h = getSetting("setup_code_hash", "");
     if (!h || !(await Bun.password.verify(code, h))) { await Bun.sleep(800); err(403, "설정 코드가 맞지 않습니다 (프로그램을 실행한 창 · 로그에 나온 코드)"); }
-    const u = q1("SELECT * FROM users WHERE login=? AND active=1 AND role IN ('master','lead')", str(body.login, 50));
-    if (!u) err(400, "마스터 또는 팀장 계정의 아이디를 적으세요");
+    const u = q1("SELECT * FROM users WHERE login=? AND active=1 AND role IN ('master','lead','exec')", str(body.login, 50));
+    if (!u) err(400, "마스터 · 팀장 · 임원 계정의 아이디를 적으세요");
     const pw = String(body.pw || ""); if (pw.length < 8) err(400, "관리자 비밀번호는 8자 이상");
     run("UPDATE users SET pw=?, must_change=0, fails=0, locked_until=NULL WHERE id=?", await Bun.password.hash(pw), u.id);
     setSetting("setup_code_hash", ""); audit(u.id, "처음 설정", u.login, "");
@@ -450,7 +475,7 @@ export async function handle(req: Request, url: URL): Promise<Response> {
       const last = getSetting("askadmin_" + u.id, "");
       if (!last || Date.now() - Number(last) > 10 * 60e3) {
         setSetting("askadmin_" + u.id, String(Date.now()));
-        notify(q("SELECT id FROM users WHERE active=1 AND role IN ('master','lead')").map((x: any) => x.id), "계정", `${u.name} (${u.login}) 이(가) 비밀번호 초기화를 요청했습니다 → 관리 > 계정에서 초기화`, "#/admin");
+        notify(q("SELECT id FROM users WHERE active=1 AND IFNULL(removed,0)=0 AND role IN ('master','lead','exec')").map((x: any) => x.id), "계정", `${u.name} (${u.login}) 이(가) 비밀번호 초기화를 요청했습니다 → 관리 > 계정에서 초기화`, "#/admin");
         audit(u.id, "초기화 요청", u.login, "");
       }
     }
@@ -548,7 +573,7 @@ export async function handle(req: Request, url: URL): Promise<Response> {
       if (t.user_id !== me.id && chg.length) {   // 0.7.0: 다른 사람(지정한 PL · 팀장 · 마스터)이 내 업무를 바꿈
         const n = q1("SELECT * FROM tasks WHERE id=?", t.id);
         run("UPDATE tasks SET flag=1 WHERE id=?", t.id);
-        notify(t.user_id, "업무", `${me.name} 이(가) 업무를 바꿨습니다: ${n.title}`, "#/me", { pop: true, data: { what: "업무 변경", by: me.name, 제목: n.title, 요약: n.summary || "", 목표일: n.target || "", 모델: n.model_id ? q1("SELECT name FROM models WHERE id=?", n.model_id)?.name || "" : "" } });
+        notify(t.user_id, "업무", `${me.name} 이(가) 업무를 바꿨습니다: ${n.title}`, taskLink(t.user_id), { pop: true, data: { what: "업무 변경", by: me.name, 제목: n.title, 요약: n.summary || "", 목표일: n.target || "", 모델: n.model_id ? q1("SELECT name FROM models WHERE id=?", n.model_id)?.name || "" : "" } });
       }
       return json(taskOut(q1("SELECT * FROM tasks WHERE id=?", t.id)));
     }
@@ -564,7 +589,7 @@ export async function handle(req: Request, url: URL): Promise<Response> {
   }
   // PL이 통상 업무 지정 (여러 명에게 한 번에) · 내가 지정한 업무 보기
   if (p === "/api/assign" && m === "POST") {
-    if (!isAdmin(me) && !isPL(me)) err(403, "업무 지정은 PL · 팀장이 합니다");
+    if (!isAdmin(me) && !isPL(me)) err(403, "업무 지정은 PL · 팀장 · 임원이 합니다");
     const ids: number[] = Array.from(new Set((body.user_ids || []).map(Number)));
     if (!ids.length) err(400, "받을 사람을 고르세요");
     const v = checkTaskInput({ ...body, kind: "통상" }, true);
@@ -579,7 +604,7 @@ export async function handle(req: Request, url: URL): Promise<Response> {
           id, "통상", v.model_id ?? null, v.title, v.start ?? null, v.target ?? null, v.importance ?? "", v.category ?? "", v.note ?? "", id, me.id, grp, summary, id !== me.id ? 1 : 0);
         if (v.models) run("UPDATE tasks SET models=? WHERE id=last_insert_rowid()", v.models);   // 0.8.0
         made.push(u.name);
-        if (id !== me.id) notify(id, "업무", `${me.name} 이(가) 업무를 지정했습니다: ${v.title}${v.target ? ` (목표 ${v.target})` : ""}`, "#/me",
+        if (id !== me.id) notify(id, "업무", `${me.name} 이(가) 업무를 지정했습니다: ${v.title}${v.target ? ` (목표 ${v.target})` : ""}`, taskLink(id),
           { pop: true, data: { what: "업무 지정", by: me.name, 제목: v.title, 요약: summary, 목표일: v.target || "", 모델: v.model_id ? q1("SELECT name FROM models WHERE id=?", v.model_id)?.name || "" : "" } });
         // 0.7.2: 다른 파트 사람에게 지정하면 그 파트 PL에게도 알림 (🔔만)
         if (isPL(me) && u.part && u.part !== me.part)
@@ -601,7 +626,11 @@ export async function handle(req: Request, url: URL): Promise<Response> {
     const rows = q(`SELECT t.*, u.name uname FROM tasks t JOIN users u ON u.id=t.user_id WHERE t.assigned_by=? ORDER BY t.id DESC`, me.id).map((t: any) => ({ ...taskOut(t), uname: t.uname }));
     return json(rows);
   }
-  // 요청하기 (팀원 → 마스터 · PL · 팀장)
+  // 0.8.3: 받은 업무 (팀장 · 임원이 지정받은 업무 · 시간 입력 없음)
+  if (p === "/api/recv" && m === "GET") {
+    return json(q("SELECT * FROM tasks WHERE user_id=? AND assigned_by IS NOT NULL AND hidden=0 ORDER BY (done IS NOT NULL OR progress=100), IFNULL(target,'9999-12-31'), id DESC", me.id).map(taskOut));
+  }
+  // 요청하기 (팀원 → 마스터 · PL · 팀장 · 임원)
   if (p === "/api/requests" && m === "GET") {
     const box = url.searchParams.get("box") === "out" ? "out" : "in";
     const rows = box === "in" ? q("SELECT * FROM requests WHERE to_id=? AND hidden_to=0 ORDER BY status='완료', id DESC LIMIT 300", me.id)
@@ -610,7 +639,7 @@ export async function handle(req: Request, url: URL): Promise<Response> {
   }
   if (p === "/api/requests" && m === "POST") {
     const to = Number(body.to_id); const text = str(body.text, 2000);
-    if (!reqTargets(me).some((x: any) => x.id === to)) err(403, "요청은 마스터 · 팀장 · 우리 파트 PL에게 보낼 수 있습니다");
+    if (!reqTargets(me).some((x: any) => x.id === to)) err(403, "요청은 마스터 · 팀장 · 임원 · 우리 파트 PL에게 보낼 수 있습니다");
     if (!text) err(400, "요청 내용을 적어 주세요");
     const r = run("INSERT INTO requests(from_id,to_id,text) VALUES(?,?,?)", me.id, to, text);
     audit(me.id, "요청 보냄", String(to), { text });
@@ -1077,16 +1106,17 @@ export async function handle(req: Request, url: URL): Promise<Response> {
 
   // ── 관리 (팀장 · 마스터) ──
   if (p.startsWith("/api/admin/")) {
-    if (!isAdmin(me)) err(403, "팀장 · 마스터만 쓸 수 있습니다");
+    if (!isAdmin(me)) err(403, "팀장 · 임원 · 마스터만 쓸 수 있습니다");
     const what = p.slice(11);
     if (what === "users" && m === "POST") {
       const login = str(body.login, 30), name = str(body.name, 40); if (!login || !name) err(400, "아이디 · 이름을 입력하세요");
-      if (!["member", "pl", "lead", "master"].includes(body.role)) err(400, "권한 오류");
+      if (!ROLES.includes(body.role)) err(400, "권한 오류");
       if (body.role === "master" && me.role !== "master") err(403, "마스터 계정은 마스터만 만들 수 있습니다");
+      if (body.role === "exec" && me.role !== "master") err(403, "임원 계정은 마스터만 만들 수 있습니다");
       if (q1("SELECT 1 FROM users WHERE login=?", login)) err(400, "이미 있는 아이디입니다");
       const pw = tempPw(); const joined = dOrNull(body.joined);
       const r = run("INSERT INTO users(login,name,title,part,role,pw,must_change,ord,joined) VALUES(?,?,?,?,?,?,1,(SELECT IFNULL(MAX(ord),0)+1 FROM users),?)", login, name, str(body.title, 20), str(body.part, 30), body.role, await Bun.password.hash(pw), joined);
-      if (body.role !== "lead") await ensureFixedRows(Number(r.lastInsertRowid));
+      if (!LEADS.includes(body.role)) await ensureFixedRows(Number(r.lastInsertRowid));
       audit(me.id, "계정 추가", login, { name, role: body.role, part: body.part, 입사일: joined }); return json({ ok: true, temp: pw });
     }
     // 엑셀 → 웹 전환 (기준일까지 엑셀 값) · dry=true 면 미리보기만
@@ -1098,20 +1128,46 @@ export async function handle(req: Request, url: URL): Promise<Response> {
       try { const r = await importWork(body.seed, str(body.from || "2000-01-01", 10), str(body.to || body.cutoff, 10), !!body.dry, body.web_start ? String(body.web_start) : undefined); return json({ ok: true, dry: !!body.dry, ...r }); }
       catch (e: any) { err(400, "가져오기 실패: " + String(e?.message || e).slice(0, 200)); }
     }
-    mt = what.match(/^users\/(\d+)(\/reset)?$/);
+    mt = what.match(/^users\/(\d+)(\/reset|\/remove)?$/);
     if (mt) {
       const tu = q1("SELECT * FROM users WHERE id=?", Number(mt[1])); if (!tu) err(404, "없는 계정");
-      if (tu.role === "master" && me.role !== "master") err(403, "마스터 계정은 마스터만 고칩니다");
-      if (mt[2] && m === "POST") {
+      const tRoles = [tu.role, tu.role_back || ""];
+      if (tRoles.includes("master") && me.role !== "master") err(403, "마스터 계정은 마스터만 고칩니다");
+      if (tRoles.includes("exec") && !["master", "exec"].includes(me.role)) err(403, "임원 계정은 마스터 · 임원만 고칩니다");
+      // 0.8.3: 계정 목록에서 삭제 (퇴사일을 넣은 계정만 · 퇴사일까지의 기록은 업무로드 · 이슈에 그대로 남음) / 되살리기
+      if (mt[2] === "/remove" && m === "POST") {
+        if (body.removed === false || body.removed === 0) {
+          run("UPDATE users SET removed=0, removed_at='' WHERE id=?", tu.id);
+          audit(me.id, "계정 되살리기", tu.login, ""); return json({ ok: true });
+        }
+        if (tu.id === me.id) err(400, "자기 계정은 지울 수 없습니다");
+        if (!tu.left_on || tu.left_on > today()) err(400, "퇴사일을 넣고 저장한 계정만 지울 수 있습니다 (오늘 지우려면 퇴사일을 오늘로 저장)");
+        run("UPDATE users SET removed=1, removed_at=datetime('now','localtime'), role_back='', role_until='' WHERE id=?", tu.id);
+        run("DELETE FROM sessions WHERE user_id=?", tu.id);
+        audit(me.id, "계정 삭제 (목록에서 · 기록은 남음)", tu.login, { name: tu.name, 퇴사일: tu.left_on }); return json({ ok: true });
+      }
+      if (mt[2] === "/reset" && m === "POST") {
         const pw = tempPw();
         run("UPDATE users SET pw=?, must_change=1, fails=0, locked_until=NULL WHERE id=?", await Bun.password.hash(pw), tu.id);
         run("DELETE FROM sessions WHERE user_id=?", tu.id);
         audit(me.id, "비밀번호 초기화", tu.login, ""); return json({ ok: true, temp: pw });
       }
       if (m === "PUT") {
-        const role = body.role ?? tu.role; if (!["member", "pl", "lead", "master"].includes(role)) err(400, "권한 오류");
-        if (role === "master" && me.role !== "master") err(403, "마스터 권한은 마스터만 줄 수 있습니다");
+        const role = body.role ?? tu.role; if (!ROLES.includes(role)) err(400, "권한 오류");
+        if (role === "master" && tu.role !== "master" && me.role !== "master") err(403, "마스터 권한은 마스터만 줄 수 있습니다");
+        if (role === "exec" && tu.role !== "exec" && me.role !== "master") err(403, "임원 권한은 마스터만 줄 수 있습니다");
         if (tu.id === me.id && role !== tu.role) err(400, "자기 권한은 바꿀 수 없습니다");
+        // 0.8.3: 임시 권한 — role_until(돌아가는 날)을 넣으면 그날 원래 권한(role_back)으로 자동으로 돌아감
+        let roleBack = tu.role_back || "", roleUntil = tu.role_until || "";
+        if ("role_until" in body) {
+          const until = dOrNull(body.role_until);
+          if (!until) { roleBack = ""; roleUntil = ""; }
+          else {
+            if (until <= today()) err(400, "임시 권한이 끝나는 날은 내일 이후로 넣습니다");
+            if (!roleBack) { if (role === tu.role) err(400, "임시 권한: 권한을 바꾸고 끝나는 날을 넣으세요 (지금 권한과 같습니다)"); roleBack = tu.role; }
+            if (role === roleBack) { roleBack = ""; roleUntil = ""; } else roleUntil = until;
+          }
+        } else if (role !== tu.role) { roleBack = ""; roleUntil = ""; }
         if (role === "pl" && q1("SELECT 1 FROM issue_members m JOIN issues i ON i.id=m.issue_id WHERE m.user_id=? AND i.hidden=0 AND i.done IS NULL AND i.stage<6", tu.id))
           audit(me.id, "알림", tu.login, "PL로 바꾼 사람이 진행 중 이슈 담당으로 남아 있음");
         const joined = body.joined === undefined ? tu.joined : dOrNull(body.joined), left = body.left_on === undefined ? tu.left_on : dOrNull(body.left_on);
@@ -1119,8 +1175,9 @@ export async function handle(req: Request, url: URL): Promise<Response> {
         if (left && tu.id === me.id) err(400, "자기 계정은 퇴사 처리할 수 없습니다");
         if (left && role === "master" && !q1(`SELECT 1 FROM users WHERE role='master' AND active=1 AND id<>? AND (IFNULL(left_on,'')='' OR left_on>=?)`, tu.id, today())) err(400, "마지막 마스터는 퇴사 처리할 수 없습니다 (먼저 다른 사람에게 마스터를 주세요)");
         run("UPDATE users SET name=?, title=?, part=?, role=?, active=?, email=?, joined=?, left_on=? WHERE id=?", str(body.name ?? tu.name, 40), str(body.title ?? tu.title, 20), str(body.part ?? tu.part, 30), role, body.active === undefined ? tu.active : body.active ? 1 : 0, str(body.email ?? tu.email ?? "", 120).toLowerCase(), joined, left, tu.id);
+        run("UPDATE users SET role_back=?, role_until=? WHERE id=?", roleBack, roleUntil, tu.id);
         if (left && left < today()) run("DELETE FROM sessions WHERE user_id=?", tu.id);
-        if (role !== "lead") await ensureFixedRows(tu.id);
+        if (!LEADS.includes(role)) await ensureFixedRows(tu.id);
         if (body.active === false || body.active === 0) run("DELETE FROM sessions WHERE user_id=?", tu.id);
         audit(me.id, "계정 수정", tu.login, body); return json({ ok: true });
       }

@@ -15,7 +15,7 @@ export function missReminder(force = false) {
   if (!force && new Date().getHours() < 8) return R;
   const hs = getSetting("hstart", "2026-10-12"), ws = getSetting("web_start", "2026-11-16");
   const start = ws > hs ? ws : hs;
-  const users = q("SELECT id, name, part, role FROM users WHERE active=1 AND role<>'lead' AND (IFNULL(left_on,'')='' OR left_on>=?) ORDER BY ord,id", t) as any[];
+  const users = q("SELECT id, name, part, role FROM users WHERE active=1 AND role NOT IN ('lead','exec') AND IFNULL(removed,0)=0 AND (IFNULL(left_on,'')='' OR left_on>=?) ORDER BY ord,id", t) as any[];
   // 1) 전 근무일 미입력 → 본인
   if (force || getSetting("miss_daily", "") !== t) {
     let d = addDays(t, -1); while (!isWorkday(c, d)) d = addDays(d, -1);
