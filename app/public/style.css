@@ -791,3 +791,11 @@ body.mresizing,body.mresizing *{user-select:none!important}
 
 /* 0.8.2.1: 그날 한 일 = 주간 한 일 양식 (한 일 한 줄) */
 .wl-ln.one{grid-template-columns:1fr}
+/* 0.8.4: Ctrl + Enter 안내 · 이슈 하위 업무 */
+.modal .ft .ctrl-hint{margin-right:auto;align-self:center}
+.ino-tag{display:inline-block;font-size:11px;font-weight:600;padding:0 5px;margin-right:4px;border:1px solid var(--line);border-radius:4px;color:var(--muted);white-space:nowrap}
+.t.sub{padding-left:14px}
+.sub-mk{color:var(--muted)}
+.isubs{margin-top:10px;padding-top:8px;border-top:1px solid var(--line)}
+.isub-t{width:100%;margin-top:4px}
+.isub-t td{padding:3px 4px;border-bottom:1px solid var(--line)}

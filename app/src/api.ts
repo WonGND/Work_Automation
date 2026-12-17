@@ -75,7 +75,8 @@ function meta(u: User) {
     perms: { admin: isAdmin(u), sheet: hasSheet(u), pl: isPL(u), plPart: plPart(u), master: u.role === "master", std: isAdmin(u) || isPL(u), assign: isAdmin(u) || isPL(u) },
     acctFiles: isAdmin(u) ? acctFiles().length : 0,
     reqTargets: reqTargets(u).map((x: any) => ({ id: x.id, name: x.name, role: x.role, part: x.part })),
-    myEmail: q1("SELECT email FROM users WHERE id=?", u.id)?.email || "", mailReady: mailReady(), mailDomain: getSetting("mail_domain", ""),
+    myEmail: q1("SELECT email FROM users WHERE id=?", u.id)?.email || "", mailReady: mailReady(),
+    mailAssign: getSetting("mail_assign", "0") === "1", mailAssignDefault: getSetting("mail_assign_default", "1") === "1", mailDomain: getSetting("mail_domain", ""),
     notifUnread: q1("SELECT COUNT(*) n FROM notifs WHERE user_id=? AND read=0", u.id)?.n || 0,
     reqPending: q1("SELECT COUNT(*) n FROM requests WHERE to_id=? AND status='대기' AND hidden_to=0", u.id)?.n || 0,
     dots: dotCount(u.id),
@@ -169,10 +170,18 @@ function issueRow(i: any, c = ctx()) {
   const mem = membersOf(i.id);
   const m = i.model_id ? c.models.get(i.model_id) : null;
   const tot = q("SELECT user_id, SUM(hours) h, COUNT(CASE WHEN text<>'' THEN 1 END) n, MAX(CASE WHEN text<>'' THEN date END) last FROM issue_logs WHERE issue_id=? GROUP BY user_id", i.id);
+  // 0.8.4: 하위 업무 시간도 담당별 투입에 더함 (시간 기록 자체는 업무 시간 표에만 있음 · 이중으로 세지 않음)
+  for (const s of q(`SELECT t.user_id, SUM(h.hours) h, COUNT(CASE WHEN IFNULL(n.text,'')<>'' THEN 1 END) n, MAX(CASE WHEN IFNULL(n.text,'')<>'' THEN h.date END) last
+      FROM task_hours h JOIN tasks t ON t.id=h.task_id LEFT JOIN task_notes n ON n.task_id=h.task_id AND n.date=h.date WHERE t.issue_id=? GROUP BY t.user_id`, i.id)) {
+    const x = tot.find((y: any) => y.user_id === s.user_id);
+    if (x) { x.h += s.h; x.n += s.n; if (s.last && (!x.last || s.last > x.last)) x.last = s.last; } else tot.push(s);
+  }
+  const subs = q(`SELECT t.id, t.title, t.user_id, u.name uname, t.target, t.progress, t.done, t.assigned_by, (SELECT IFNULL(SUM(hours),0) FROM task_hours WHERE task_id=t.id) h
+      FROM tasks t JOIN users u ON u.id=t.user_id WHERE t.issue_id=? AND t.hidden=0 ORDER BY (t.done IS NOT NULL OR IFNULL(t.progress,0)=100), t.id`, i.id);
   const st = scheduleState(i.target, i.done, stageDone(i));
   const plUsers = new Set(q("SELECT id FROM users WHERE role='pl'").map((x: any) => x.id));
   const f = imgPath(i.image);
-  return { ...i, items: itemsOf(i), box_meta: boxMeta(i), now: nowBox(i), has_image: !!f && existsSync(f), model: m?.name || "", part: m?.part || "", members: mem, hours: tot, sched: st,
+  return { ...i, items: itemsOf(i), box_meta: boxMeta(i), now: nowBox(i), has_image: !!f && existsSync(f), model: m?.name || "", part: m?.part || "", members: mem, hours: tot, subs, sched: st,
     progress: (c.stagePct[(i.stage || 1) - 1] ?? 0),
     needDelay: st.cls === "late" && !str(i.delay_reason),
     plAssigned: mem.filter((x: any) => plUsers.has(x.user_id)).map((x: any) => x.name) };
@@ -184,7 +193,8 @@ function taskOut(t: any) {
   const fin = !!t.done || t.progress === 100;
   const by = t.assigned_by ? q1("SELECT name FROM users WHERE id=?", t.assigned_by)?.name || "" : "";
   const notes = q1("SELECT COUNT(*) n FROM task_notes WHERE task_id=? AND text<>''", t.id)?.n || 0;
-  return { ...t, total: h, assigned_name: by, notes, sched: t.kind === "통상" ? scheduleState(t.target, t.done, fin) : { cls: "", text: "" } };
+  const iss = t.issue_id ? q1("SELECT no, title FROM issues WHERE id=?", t.issue_id) : null;   // 0.8.4: 이슈 하위 업무
+  return { ...t, total: h, assigned_name: by, notes, issue_no: iss?.no || "", issue_title: iss?.title || "", sched: t.kind === "통상" ? scheduleState(t.target, t.done, fin) : { cls: "", text: "" } };
 }
 // 요청을 보낼 수 있는 사람: 마스터 · 팀장 · 임원 · 우리 파트 PL (나 제외)
 function reqTargets(me: User) {
@@ -235,7 +245,36 @@ function checkTaskInput(b: any, isNew: boolean) {
   if ("importance" in b) { if (!["", "상", "중", "하"].includes(b.importance || "")) err(400, "중요도는 상 · 중 · 하"); out.importance = b.importance || ""; }
   if ("category" in b) { out.category = str(b.category, 200); if (out.category && !q1("SELECT 1 FROM categories WHERE name=?", out.category)) err(400, "업무 분류 목록에 없는 값입니다"); }
   if ("note" in b) out.note = str(b.note, 2000);
+  // 0.8.4: 이슈 하위 업무 — 이슈에 붙이면 모델은 그 이슈 모델 (배율 · 업무로드도 이슈 모델 기준). 떼면 모델은 그대로 둠
+  if ("issue_id" in b) {
+    const iid = b.issue_id ? Number(b.issue_id) : null;
+    if (iid) {
+      const iss = q1("SELECT id, model_id FROM issues WHERE id=?", iid); if (!iss) err(400, "없는 이슈입니다");
+      if ((out.kind || b.kind || "통상") !== "통상") err(400, "이슈 하위 업무는 통상 업무만 됩니다");
+      out.issue_id = iid; out.model_id = iss.model_id ?? null; out.models = "";
+    } else out.issue_id = null;
+  }
   return out;
+}
+// 0.8.4: 업무 지정 메일 — 관리 > 메일 설정에서 켜야 보냄 · 개인은 내 정보 > 알림 설정 (없으면 관리의 기본값) · 실패해도 사이트는 그대로 (변경 기록에만)
+function assignMailTo(uid: number) {
+  if (getSetting("mail_assign", "0") !== "1" || !mailReady()) return "";
+  const u = q1("SELECT email, active, IFNULL(removed,0) removed FROM users WHERE id=?", uid); if (!u?.email || !u.active || u.removed) return "";
+  const p = q1("SELECT value FROM user_prefs WHERE user_id=? AND key='mailAssign'", uid)?.value;
+  const on = p == null ? getSetting("mail_assign_default", "1") === "1" : (p === "true" || p === "1");
+  return on ? u.email : "";
+}
+function assignMail(uid: number, subject: string, lines: string[], link: string) {
+  const to = assignMailTo(uid); if (!to) return;
+  const text = [...lines, "", `바로 가기: ${link}`, "", "보내기 전용 메일입니다. 받지 않으려면 업무관리 > 내 정보 > 알림 설정에서 끄세요."].join("\n");
+  sendMail(to, `[회로팀 업무관리] ${subject}`, text)
+    .then(() => audit(null, "업무 메일 보냄", to, subject))
+    .catch((e: any) => audit(null, "업무 메일 실패", to, { subject, err: String(e?.message || e).slice(0, 200) }));
+}
+// 0.8.4: 이 이슈에 업무를 붙일 수 있나 (관리하는 사람 · 담당 · 이미 하위 업무를 가진 사람)
+function canSeeIssueId(u: User, iid: number) {
+  const iss = q1("SELECT * FROM issues WHERE id=?", iid); if (!iss) return false;
+  return canManageIssue(u, iss) || !!q1("SELECT 1 FROM issue_members WHERE issue_id=? AND user_id=?", iid, u.id) || !!q1("SELECT 1 FROM tasks WHERE issue_id=? AND user_id=? AND hidden=0", iid, u.id);
 }
 
 // ── 시간 ──
@@ -267,7 +306,8 @@ function weekData(uid: number, from: string, n = 7) {   // n = 7 (주간) 또는
       (splits[x.date] ||= []).push({ model_id: x.model_id, model: x.model_id ? (c.models.get(x.model_id)?.name || "") : "공통", hours: x.hours, text: x.text || "" });
     rows.push({ type: "task", id: tk.id, kind: tk.kind, title: tk.title, model: tk.model_id ? c.models.get(tk.model_id)?.name : "", fixed: tk.fixed, fixedKey: tk.fixed_key || "",
       modelIds: mids.length > 1 ? mids : (tk.model_id ? [tk.model_id] : []), models: mids.length > 1 ? mids.map(id => c.models.get(id)?.name || "") : [], split: mids.length > 1 || tk.fixed_key === "5", splits, hidden: tk.hidden, done: fin, doneAt: fin ? (tk.done || "") : "", hours: hrs, texts,
-      assigned: tk.assigned_by ? (q1("SELECT name FROM users WHERE id=?", tk.assigned_by)?.name || "") : "", progress: tk.progress, flag: tk.flag ? 1 : 0 });
+      assigned: tk.assigned_by ? (q1("SELECT name FROM users WHERE id=?", tk.assigned_by)?.name || "") : "", progress: tk.progress, flag: tk.flag ? 1 : 0,
+      ...(tk.issue_id ? (() => { const ii = q1("SELECT no, title FROM issues WHERE id=?", tk.issue_id); return { issueId: tk.issue_id, issueNo: ii?.no || "", issueTitle: ii?.title || "" }; })() : {}) });
   }
   const iss = q(`SELECT i.*, m.role, m.flag mflag FROM issues i JOIN issue_members m ON m.issue_id=i.id WHERE m.user_id=? ORDER BY i.no`, uid);
   const seen = new Set<number>();
@@ -531,6 +571,7 @@ export async function handle(req: Request, url: URL): Promise<Response> {
       me.id, v.kind, v.model_id ?? null, v.title, v.kind === "통상" ? v.progress ?? 0 : null, v.start ?? null, v.target ?? null, v.done ?? null, v.importance ?? "", v.category ?? "", v.note ?? "", me.id);
     const tid = Number(r.lastInsertRowid);
     if (v.models) run("UPDATE tasks SET models=? WHERE id=?", v.models, tid);   // 0.8.0
+    if (v.issue_id) { if (!canSeeIssueId(me, v.issue_id)) err(403, "볼 수 있는 이슈(담당 · 우리 파트)에만 붙일 수 있습니다"); run("UPDATE tasks SET issue_id=? WHERE id=?", v.issue_id, tid); }   // 0.8.4
     for (const x of hrs) {
       run("INSERT INTO task_hours(task_id,date,hours) VALUES(?,?,?)", tid, x.date, x.hours);
       if (x.text) run("INSERT INTO task_notes(task_id,date,text) VALUES(?,?,?)", tid, x.date, x.text);
@@ -544,7 +585,8 @@ export async function handle(req: Request, url: URL): Promise<Response> {
   if (mt) {
     const t = q1("SELECT * FROM tasks WHERE id=?", Number(mt[1])); if (!t) err(404, "없는 업무입니다");
     if (m === "GET") {
-      if (!canSeeUser(me, t.user_id) && t.assigned_by !== me.id) err(403, "볼 수 없습니다");
+      const subMgr = t.issue_id ? (() => { const ii = q1("SELECT * FROM issues WHERE id=?", t.issue_id); return !!ii && canManageIssue(me, ii); })() : false;   // 0.8.4: 이슈 관리자는 하위 업무를 봄
+      if (!canSeeUser(me, t.user_id) && t.assigned_by !== me.id && !subMgr) err(403, "볼 수 없습니다");
       return json({ ...taskOut(t), notes_list: q("SELECT n.date, n.text, IFNULL(h.hours,0) hours FROM task_notes n LEFT JOIN task_hours h ON h.task_id=n.task_id AND h.date=n.date WHERE n.task_id=? AND n.text<>'' ORDER BY n.date DESC", t.id),
         hours_list: q("SELECT date, hours FROM task_hours WHERE task_id=? ORDER BY date DESC LIMIT 60", t.id), canEdit: canEditTask(me, t),
         split_dates: q("SELECT date, GROUP_CONCAT(model_id) ms FROM task_splits WHERE task_id=? GROUP BY date ORDER BY date", t.id).map((x: any) => ({ date: x.date, models: String(x.ms).split(",").map(Number) })) });
@@ -557,8 +599,13 @@ export async function handle(req: Request, url: URL): Promise<Response> {
       return json({ ok: true });
     }
     if (m === "PUT") {
-      const v = checkTaskInput(body, false);
+      const v = checkTaskInput({ ...body, kind: body.kind ?? t.kind }, false);
+      if (!("kind" in body)) delete v.kind;
       if (t.fixed && (v.kind && v.kind !== t.kind)) err(400, "기본 행의 구분은 바꿀 수 없습니다");
+      if ("issue_id" in v && v.issue_id !== (t.issue_id ?? null)) {   // 0.8.4: 이슈에 붙이기 · 떼기
+        if (t.fixed) err(400, "기본 행은 이슈에 붙일 수 없습니다");
+        if (v.issue_id && !canSeeIssueId(me, v.issue_id)) err(403, "볼 수 있는 이슈(담당 · 우리 파트)에만 붙일 수 있습니다");
+      } else if ("issue_id" in v) { delete v.issue_id; if (t.issue_id) { delete v.model_id; delete v.models; } }
       const keys = Object.keys(v); if (!keys.length) return json(taskOut(t));
       if ("summary" in body && t.assigned_by === me.id) { v.summary = str(body.summary, 200); if (!keys.includes("summary")) keys.push("summary"); }
       run(`UPDATE tasks SET ${keys.map(k => k + "=?").join(",")}, updated=datetime('now','localtime') WHERE id=?`, ...keys.map(k => v[k]), t.id);
@@ -569,10 +616,11 @@ export async function handle(req: Request, url: URL): Promise<Response> {
         for (const d of q("SELECT DISTINCT date FROM task_splits WHERE task_id=?", t.id).map((x: any) => x.date))
           if (keep.length < 2 || q("SELECT model_id FROM task_splits WHERE task_id=? AND date=?", t.id, d).some((x: any) => !keep.includes(x.model_id))) unsplit(t.id, d, me.id);
       }
-      const chg = ["title", "model_id", "models", "start", "target", "summary", "note", "importance"].filter(k => k in v && (v[k] ?? "") !== (t[k] ?? ""));
+      const chg = ["title", "model_id", "models", "start", "target", "summary", "note", "importance", "issue_id"].filter(k => k in v && (v[k] ?? "") !== (t[k] ?? ""));
       if (t.user_id !== me.id && chg.length) {   // 0.7.0: 다른 사람(지정한 PL · 팀장 · 마스터)이 내 업무를 바꿈
         const n = q1("SELECT * FROM tasks WHERE id=?", t.id);
         run("UPDATE tasks SET flag=1 WHERE id=?", t.id);
+        if (getSetting("mail_assign_change", "0") === "1") assignMail(t.user_id, `업무 변경: ${n.title}`, [`${me.name} 님이 업무를 바꿨습니다.`, "", `업무: ${n.title}`, ...(n.summary ? [`요약: ${n.summary}`] : []), ...(n.target ? [`목표일: ${n.target}`] : [])], `${url.origin}/${taskLink(t.user_id)}`);   // 0.8.4
         notify(t.user_id, "업무", `${me.name} 이(가) 업무를 바꿨습니다: ${n.title}`, taskLink(t.user_id), { pop: true, data: { what: "업무 변경", by: me.name, 제목: n.title, 요약: n.summary || "", 목표일: n.target || "", 모델: n.model_id ? q1("SELECT name FROM models WHERE id=?", n.model_id)?.name || "" : "" } });
       }
       return json(taskOut(q1("SELECT * FROM tasks WHERE id=?", t.id)));
@@ -593,9 +641,14 @@ export async function handle(req: Request, url: URL): Promise<Response> {
     const ids: number[] = Array.from(new Set((body.user_ids || []).map(Number)));
     if (!ids.length) err(400, "받을 사람을 고르세요");
     const v = checkTaskInput({ ...body, kind: "통상" }, true);
+    // 0.8.4: 이슈 하위 업무 — 그 이슈를 관리하는 사람(그 파트 PL · 팀장 · 임원 · 마스터)만
+    const subIss = v.issue_id ? q1("SELECT * FROM issues WHERE id=?", v.issue_id) : null;
+    if (subIss && !canManageIssue(me, subIss)) err(403, `${subIss.no}: 이 이슈에 하위 업무를 지정할 수 없습니다 (그 파트 PL · 팀장 · 임원 · 마스터)`);
+    if (subIss?.hidden) err(400, `${subIss.no}: 삭제한 이슈입니다`);
+    const subTag = subIss ? `[${subIss.no}] ` : "";
     const summary = str(body.summary, 200);
     const grp = `${Date.now().toString(36)}-${me.id}`;
-    const made: string[] = [];
+    const made: string[] = []; const mails: number[] = [];
     db.transaction(() => {
       for (const id of ids) {
         const u = q1("SELECT * FROM users WHERE id=?", id);
@@ -603,19 +656,27 @@ export async function handle(req: Request, url: URL): Promise<Response> {
         run(`INSERT INTO tasks(user_id,kind,model_id,title,progress,start,target,done,importance,category,note,ord,assigned_by,assign_group,summary,flag) VALUES(?,?,?,?,0,?,?,NULL,?,?,?,(SELECT IFNULL(MAX(ord),0)+1 FROM tasks WHERE user_id=?),?,?,?,?)`,
           id, "통상", v.model_id ?? null, v.title, v.start ?? null, v.target ?? null, v.importance ?? "", v.category ?? "", v.note ?? "", id, me.id, grp, summary, id !== me.id ? 1 : 0);
         if (v.models) run("UPDATE tasks SET models=? WHERE id=last_insert_rowid()", v.models);   // 0.8.0
-        made.push(u.name);
-        if (id !== me.id) notify(id, "업무", `${me.name} 이(가) 업무를 지정했습니다: ${v.title}${v.target ? ` (목표 ${v.target})` : ""}`, taskLink(id),
-          { pop: true, data: { what: "업무 지정", by: me.name, 제목: v.title, 요약: summary, 목표일: v.target || "", 모델: v.model_id ? q1("SELECT name FROM models WHERE id=?", v.model_id)?.name || "" : "" } });
+        if (subIss) run("UPDATE tasks SET issue_id=? WHERE id=last_insert_rowid()", subIss.id);   // 0.8.4
+        made.push(u.name); if (id !== me.id) mails.push(id);
+        if (id !== me.id) notify(id, "업무", `${me.name} 이(가) ${subIss ? "이슈 하위 업무를" : "업무를"} 지정했습니다: ${subTag}${v.title}${v.target ? ` (목표 ${v.target})` : ""}`, taskLink(id),
+          { pop: true, data: { what: subIss ? "이슈 하위 업무 지정" : "업무 지정", by: me.name, ...(subIss ? { 이슈: `${subIss.no} ${subIss.title}` } : {}), 제목: v.title, 요약: summary, 목표일: v.target || "", 모델: v.model_id ? q1("SELECT name FROM models WHERE id=?", v.model_id)?.name || "" : "" } });
         // 0.7.2: 다른 파트 사람에게 지정하면 그 파트 PL에게도 알림 (🔔만)
         if (isPL(me) && u.part && u.part !== me.part)
           notify(q("SELECT id FROM users WHERE role='pl' AND part=? AND active=1 AND id<>?", u.part, u.id).map((x: any) => x.id), "업무", `${me.name}(${me.part} PL) 이(가) ${u.name} 에게 업무를 지정했습니다: ${v.title}${v.target ? ` (목표 ${v.target})` : ""}`, "");
       }
     })();
-    audit(me.id, "업무 지정", v.title, { to: made, ...v });
+    audit(me.id, subIss ? "이슈 하위 업무 지정" : "업무 지정", subTag + v.title, { to: made, ...v });
+    for (const id of mails) assignMail(id, `${subIss ? "이슈 하위 업무" : "업무"} 지정: ${subTag}${v.title}`, [
+      `${me.name} 님이 ${subIss ? "이슈 하위 업무" : "업무"}를 지정했습니다.`, "",
+      ...(subIss ? [`이슈: ${subIss.no} ${subIss.title}`] : []), `업무: ${v.title}`, ...(summary ? [`요약: ${summary}`] : []), ...(v.target ? [`목표일: ${v.target}`] : []),
+      ...(v.model_id ? [`모델: ${q1("SELECT name FROM models WHERE id=?", v.model_id)?.name || ""}`] : [])], `${url.origin}/${taskLink(id)}`);
     return json({ ok: true, to: made });
   }
   // 0.7.2: 내가 일을 준 사람 (PL: 업무를 볼 수 있는 사람 목록)
   if (p === "/api/assign/given" && m === "GET") {
+    // 0.8.4: 마스터도 (내가 지정한 진행 중 업무가 있는 사람)
+    if (me.role === "master") return json(q("SELECT id,name,part,title FROM users WHERE active=1 AND IFNULL(removed,0)=0 AND id<>? ORDER BY ord,id", me.id).map((u: any) => ({ ...u,
+      tasks: q1("SELECT COUNT(*) n FROM tasks WHERE user_id=? AND assigned_by=? AND hidden=0 AND done IS NULL AND IFNULL(progress,0)<100", u.id, me.id)?.n || 0, issues: 0 })).filter((u: any) => u.tasks));
     if (!isPL(me)) return json([]);
     return json(q("SELECT id,name,part,title FROM users WHERE active=1 AND id<>? ORDER BY ord,id", me.id).filter((u: any) => gaveWork(me, u.id)).map((u: any) => ({
       ...u, tasks: q1("SELECT COUNT(*) n FROM tasks WHERE user_id=? AND assigned_by=? AND hidden=0 AND done IS NULL AND IFNULL(progress,0)<100", u.id, me.id)?.n || 0,
@@ -847,6 +908,11 @@ export async function handle(req: Request, url: URL): Promise<Response> {
     const hid = url.searchParams.get("hidden") === "1" && isAdmin(me);
     let list: any[];
     if (scope === "all") { if (!isAdmin(me)) err(403, "볼 수 없습니다"); list = q(`SELECT * FROM issues ${hid ? "" : "WHERE hidden=0"} ORDER BY no`); }
+    else if (scope === "pick") {   // 0.8.4: 하위 업무 · 이슈에 붙이기 고르기 (진행 중 · 볼 수 있는 이슈) — manage=1 이면 관리하는 이슈만
+      const onlyManage = url.searchParams.get("manage") === "1";
+      list = q("SELECT * FROM issues WHERE hidden=0 AND done IS NULL AND IFNULL(stage,1)<6 ORDER BY no DESC").filter((i: any) => onlyManage ? canManageIssue(me, i) : canSeeIssueId(me, i.id));
+      return json(list.map((i: any) => ({ id: i.id, no: i.no, title: i.title, model_id: i.model_id, model: i.model_id ? c.models.get(i.model_id)?.name || "" : "", part: i.model_id ? c.models.get(i.model_id)?.part || "" : "" })));
+    }
     else if (scope === "part") {
       const pt = isAdmin(me) ? (url.searchParams.get("part") || "") : plPart(me); if (!pt) err(403, "PL만 볼 수 있습니다");
       list = q("SELECT i.* FROM issues i LEFT JOIN models md ON md.id=i.model_id WHERE i.hidden=0 AND md.part=? ORDER BY i.no", pt);
@@ -883,14 +949,19 @@ export async function handle(req: Request, url: URL): Promise<Response> {
     const iss = q1("SELECT * FROM issues WHERE id=?", Number(mt[1])); if (!iss) err(404, "없는 이슈입니다");
     const mem = membersOf(iss.id); const myRole = mem.find((x: any) => x.user_id === me.id)?.role;
     const manage = canManageIssue(me, iss);
+    const mySub = !!q1("SELECT 1 FROM tasks WHERE issue_id=? AND user_id=? AND hidden=0", iss.id, me.id);   // 0.8.4: 하위 업무를 받은 사람은 읽기
     if (m === "GET" && !mt[2]) {
-      if (!manage && !myRole) err(403, "볼 수 없습니다 (우리 파트 이슈 · 내가 담당인 이슈만)");
+      if (!manage && !myRole && !mySub) err(403, "볼 수 없습니다 (우리 파트 이슈 · 내가 담당인 이슈만)");
       const logs = q("SELECT l.*, u.name FROM issue_logs l JOIN users u ON u.id=l.user_id WHERE issue_id=? ORDER BY date DESC, u.ord", iss.id);
-      return json({ ...issueRow(iss), logs, canManage: manage, myRole: myRole || "" });
+      // 0.8.4: 하위 업무 시간 · 한 일도 담당별 투입에 (sub = 하위 업무 이름)
+      for (const s of q(`SELECT h.date, h.hours, IFNULL(n.text,'') text, t.user_id, u.name, t.title sub, t.id task_id FROM task_hours h JOIN tasks t ON t.id=h.task_id JOIN users u ON u.id=t.user_id
+          LEFT JOIN task_notes n ON n.task_id=h.task_id AND n.date=h.date WHERE t.issue_id=?`, iss.id)) logs.push(s);
+      logs.sort((a: any, b: any) => String(b.date).localeCompare(String(a.date)));
+      return json({ ...issueRow(iss), logs, canManage: manage, myRole: myRole || "", mySub });
     }
     // 0.7.3: PPT 내보내기 (그 이슈를 볼 수 있는 사람 모두) — body: { info, image, old, off: [칸 key · 항목 id] }
     if (mt[2] === "/pptx" && m === "POST") {
-      if (!manage && !myRole) err(403, "볼 수 없습니다 (우리 파트 이슈 · 내가 담당인 이슈만)");
+      if (!manage && !myRole && !mySub) err(403, "볼 수 없습니다 (우리 파트 이슈 · 내가 담당인 이슈만)");
       const o = body || {}; const off = new Set<string>(Array.isArray(o.off) ? o.off.map(String) : []);
       const row = issueRow(iss); const its = itemsOf(iss); const tv = tplView();
       const lead = mem.find((x: any) => x.role === "정")?.name || "", subs = mem.filter((x: any) => x.role !== "정").map((x: any) => x.name).join(", ");
@@ -1188,9 +1259,10 @@ export async function handle(req: Request, url: URL): Promise<Response> {
       for (const f of acctFiles()) { try { unlinkSync(join(DATA_DIR, f)); del.push(f); } catch {} }
       audit(me.id, "계정표 파일 삭제", "", del); return json({ ok: true, deleted: del });
     }
-    if (what === "mail" && m === "GET") return json({ smtp_host: getSetting("smtp_host", ""), smtp_port: getSetting("smtp_port", "25"), smtp_secure: getSetting("smtp_secure", "0"), smtp_user: getSetting("smtp_user", ""), smtp_pass_set: !!getSetting("smtp_pass", ""), smtp_tls_check: getSetting("smtp_tls_check", "1"), mail_from: getSetting("mail_from", ""), mail_domain: getSetting("mail_domain", "") });
+    if (what === "mail" && m === "GET") return json({ mail_assign: getSetting("mail_assign", "0"), mail_assign_default: getSetting("mail_assign_default", "1"), mail_assign_change: getSetting("mail_assign_change", "0"), smtp_host: getSetting("smtp_host", ""), smtp_port: getSetting("smtp_port", "25"), smtp_secure: getSetting("smtp_secure", "0"), smtp_user: getSetting("smtp_user", ""), smtp_pass_set: !!getSetting("smtp_pass", ""), smtp_tls_check: getSetting("smtp_tls_check", "1"), mail_from: getSetting("mail_from", ""), mail_domain: getSetting("mail_domain", "") });
     if (what === "mail" && m === "PUT") {
       for (const k of ["smtp_host", "smtp_port", "smtp_secure", "smtp_user", "smtp_tls_check", "mail_from", "mail_domain"]) if (k in body) setSetting(k, str(body[k], 200));
+      for (const k of ["mail_assign", "mail_assign_default", "mail_assign_change"]) if (k in body) setSetting(k, body[k] === true || body[k] === "1" ? "1" : "0");   // 0.8.4
       if (body.smtp_pass) setSetting("smtp_pass", enc(String(body.smtp_pass).slice(0, 200)));   // 암호화해서 저장
       if (body.smtp_pass_clear) setSetting("smtp_pass", "");
       audit(me.id, "메일 설정", "", { ...body, smtp_pass: body.smtp_pass ? "(바꿈)" : undefined }); return json({ ok: true });

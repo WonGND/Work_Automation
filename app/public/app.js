@@ -97,7 +97,14 @@ function modal(title, body, buttons, opts = {}) {
     close();
   };
   const ft = h("div", { class: "ft" });
-  for (const b of buttons || []) ft.append(h("button", { class: "btn " + (b.cls || ""), onclick: async () => { try { const r = await b.fn?.(); if (r !== false) close(); } catch (e) { toast(e.message, true); } } }, b.text));
+  let busy = false;
+  const runB = async b => { if (busy) return; busy = true; try { const r = await b.fn?.(); if (r !== false) close(); } catch (e) { toast(e.message, true); } finally { busy = false; } };
+  for (const b of buttons || []) ft.append(h("button", { class: "btn " + (b.cls || ""), onclick: () => runB(b) }, b.text));
+  // 0.8.4: Ctrl + Enter = 주 버튼(저장 · 보내기 …) 누르기 → 저장되면 창이 닫힘 (검사에 걸리면 안 닫히고 안내)
+  const priB = (buttons || []).find(b => /\bpri\b/.test(b.cls || ""));
+  bg._save = priB ? () => runB(priB) : null;
+  if (priB && body?.querySelector?.("textarea, input:not([type=checkbox]):not([type=radio]):not([type=file]), select, .ssel"))
+    ft.prepend(h("span", { class: "muted small ctrl-hint" }, `Ctrl + Enter = ${priB.text === "저장" ? "저장하고 닫기" : priB.text}`));
   if (!opts.noClose) ft.append(h("button", { class: "btn", onclick: tryClose }, "닫기"));
   const hd = h("div", { class: "hd", title: "제목 줄을 끌어서 창을 옮길 수 있습니다" }, title);
   const box = h("div", { class: "modal" + (opts.cls ? " " + opts.cls : "") }, hd, h("div", { class: "bd" }, body), ft);
@@ -161,6 +168,14 @@ document.addEventListener("keydown", e => {
   const bg = topBg(); if (!bg || !bg._esc) return;                      // 공지 · 알림 팝업(확인 버튼만)은 Esc 로 안 닫힘
   e.preventDefault(); bg._esc();
 });
+// 0.8.4: Ctrl + Enter — 맨 위 창의 주 버튼 (한글 입력 중이면 글자가 확정된 뒤)
+document.addEventListener("keydown", e => {
+  if (e.key !== "Enter" || !(e.ctrlKey || e.metaKey)) return;
+  const bg = topBg(); if (!bg || !bg._save) return;
+  e.preventDefault(); e.stopPropagation();
+  if (e.isComposing) { let done = false; const go = () => { if (done) return; done = true; setTimeout(() => bg.isConnected && bg._save(), 0); }; e.target.addEventListener("compositionend", go, { once: true }); setTimeout(go, 250); return; }
+  bg._save();
+}, true);
 function confirmBox(msg) {
   return new Promise(res => { let ok = false; const body = h("div", { class: "pre" }, msg);
     modal("확인", body, [{ text: "확인", cls: "pri", fn: () => { ok = true; res(true); } }]);
@@ -466,7 +481,7 @@ function buildNav() {
   const P = M.perms, items = [];
   if (P.sheet) items.push(["#/me", "내 업무"], ["#/myissues", "내 이슈"]);
   else if (P.admin) items.push(["#/recv", "받은 업무"]);   // 0.8.3: 팀장 · 임원
-  if (P.pl) items.push(["#/part", "우리 파트 이슈"]);
+  if (P.pl || P.master) items.push(["#/part", P.master ? "파트 이슈" : "우리 파트 이슈"]);   // 0.8.4: 마스터는 파트를 골라 PL 화면을 봄
   if (P.assign) items.push(["#/assign", "업무 지정"]);
   if (P.admin) items.push(["#/dash", "업무로드"], ["#/registry", "이슈 정리"], ["#/people", "사람별"]);
   if (P.std) items.push(["#/master", "기준정보"]);
@@ -552,6 +567,7 @@ async function route() {
     if (hs === "#/myissues") return pageMyIssues();
     if (hs === "#/part") return pageIssues("part");
     if (hs === "#/assign") return pageAssign();
+    if ((m = hs.match(/^#\/assign\/issue\/(\d+)$/))) return pageAssign(Number(m[1]));   // 0.8.4: 이슈 창의 [+ 하위 업무 지정]
     if (hs === "#/dash") return pageDash();
     if (hs === "#/summary" || (hs === "#/registry" && !M.perms.admin)) { location.hash = M.perms.admin ? "#/registry" : M.perms.pl ? "#/part" : "#/myissues"; return; }   // 0.7.2: 이슈 요약은 이슈 정리로 합침 · 권한 없으면 볼 수 있는 이슈 화면으로
     if (hs === "#/registry") return pageIssues("all");
@@ -573,6 +589,12 @@ function pagePw() {
       h("div", { class: "form" }, ...field("메일", em)),
       h("div", { class: "muted small", style: "margin-top:8px" }, M.mailReady ? "비밀번호를 잊으면 로그인 화면 > '비밀번호를 잊었나요?'에서 이 메일로 인증번호를 받습니다." : "메일 보내기는 서버 설정 후 쓸 수 있습니다. 그전에는 '팀장 · 마스터에게 초기화 요청'을 씁니다."),
       h("div", { class: "row", style: "margin-top:10px" }, h("button", { class: "btn pri", onclick: async () => { try { await api("PUT", "/api/me/email", { email: em.value.trim() }); M.myEmail = em.value.trim().toLowerCase(); toast("메일을 저장했습니다"); } catch (e) { toast(e.message, true); } } }, "메일 저장"))),
+    // 0.8.4: 업무 지정 메일 (관리에서 켜 둔 때만 보임)
+    ...(M.mailAssign && !M.user.must_change ? [h("h2", {}, "알림 설정"), h("div", { class: "card", style: "max-width:460px;margin-bottom:18px" }, (() => {
+      const c = h("input", { type: "checkbox", checked: !!getPref("mailAssign", M.mailAssignDefault), disabled: !M.myEmail });
+      c.addEventListener("change", () => { setPref("mailAssign", c.checked); toast(c.checked ? "업무가 지정되면 메일로도 알립니다" : "메일 알림을 껐습니다"); });
+      return h("label", { class: "chk" }, c, " 업무 · 이슈 하위 업무가 지정되면 회사 메일로도 받기");
+    })(), h("div", { class: "muted small", style: "margin-top:6px" }, M.myEmail ? `받는 주소: ${M.myEmail} · 사이트 알림(팝업 · 🔔)은 그대로 옵니다.` : "위에서 회사 메일을 먼저 저장하세요."))] : []),
     ...(M.perms.sheet ? [h("h2", {}, "입력 설정"), h("div", { class: "card", style: "max-width:460px" }, (() => {
       const c = h("input", { type: "checkbox", checked: getPref("noteInline", true) });
       c.addEventListener("change", () => { setPref("noteInline", c.checked); toast(c.checked ? "켰습니다" : "껐습니다"); });
@@ -678,7 +700,7 @@ async function renderWeek(box, uid, readonly, refreshAll) {
     h("button", { class: "btn sm wk-log", title: `이 ${mon ? "달" : "주"}에 업무 · 이슈마다 넣은 시간과 한 일을 한 창에 모아 봅니다`, onclick: () => periodLog(uid, w.from, mon) }, mon ? "📝 월간 한 일 보기" : "📝 주간 한 일 보기"),
     h("div", { class: "spacer" }),
     readonly ? "" : h("button", { class: "btn", onclick: () => requestModal() }, "✉ 요청하기"),
-    !readonly && M.user.role === "pl" && uid === M.user.id ? h("button", { class: "btn", title: `${M.user.part} 이슈 등록 (PL)`, onclick: () => issueForm(null, refreshAll) }, "+ 이슈 등록") : "",
+    !readonly && (M.user.role === "pl" || M.user.role === "master") && uid === M.user.id ? h("button", { class: "btn", title: M.user.role === "pl" ? `${M.user.part} 이슈 등록 (PL)` : "이슈 등록", onclick: () => issueForm(null, refreshAll) }, "+ 이슈 등록") : "",
     readonly ? "" : h("button", { class: "btn pri", onclick: () => taskModal(null, false, refreshAll) }, "+ 업무 추가"));
   const thead = h("thead", {}, h("tr", {}, h("th", { class: "name" }, "업무 · 이슈"), w.days.map(d => h("th", { class: "c day-lnk " + (d.workday ? "" : "we ") + (d.holiday ? "hol " : "") + (d.today ? "today" : ""), title: (d.holiday ? d.holiday + " · " : "") + "눌러서 그날 한 일 보기", onclick: e => { if (!e.target.closest(".col-grip")) dayLog(w, d.date, uid); } }, mon ? [String(Number(d.date.slice(8))), h("div", { class: "small" }, WD[new Date(d.date + "T00:00:00").getDay()])] : dd(d.date), d.holiday && !mon ? h("div", { class: "small" }, d.holiday) : "")), h("th", { class: "c" }, "합계")));
   const tbody = h("tbody");
@@ -784,12 +806,19 @@ async function renderWeek(box, uid, readonly, refreshAll) {
     const open = () => { if (dotEl) dotClear(r.type, r.id); return r.type === "issue" ? issueModal({ id: r.id }, again) : taskModal({ id: r.id }, readonly, refreshAll); };
     const name = h("td", { class: "name" },
       drag && !readonly ? dragHandle() : "",
-      h("span", { class: "t lnk", role: "button", title: (r.duty ? `할 일 (PL): ${r.duty}\n` : "") + "눌러서 내용 보기", onclick: open }, dotEl, r.type === "issue" ? [h("b", {}, r.no + " "), r.title] : r.title),
+      h("span", { class: "t lnk" + (r.issueId ? " sub" : ""), role: "button", title: (r.duty ? `할 일 (PL): ${r.duty}\n` : "") + (r.issueId ? `${r.issueNo} ${r.issueTitle} 의 하위 업무\n` : "") + "눌러서 내용 보기", onclick: open }, dotEl, r.type === "issue" ? [h("b", {}, r.no + " "), r.title] : r.issueId ? [h("span", { class: "sub-mk" }, "└ "), r.title] : r.title),
       h("span", { class: "m" }, r.type === "issue" ? [badge(r.released ? "warn" : r.plManage ? "pl" : "role", r.role), " ", r.model || "공통"] : [r.kind, r.models?.length > 1 ? h("span", { title: r.models.join(" · ") }, ` · ${r.models[0]} 외 ${r.models.length - 1}`) : r.model ? " · " + r.model : r.fixed ? (r.fixedKey === "5" ? " · 기본 행 · 모델별 나누기" : " · 기본 행") : " · 공통"],
-        r.assigned ? [" ", badge("pl", "PL 지정")] : "", r.hidden ? [" ", badge("warn", "삭제됨")] : "", r.done ? [" ", badge("done", "완료")] : ""));
+        r.issueId ? [" ", h("span", { class: "ino-tag", title: r.issueTitle }, r.issueNo)] : "", r.assigned ? [" ", badge("pl", "PL 지정")] : "", r.hidden ? [" ", badge("warn", "삭제됨")] : "", r.done ? [" ", badge("done", "완료")] : ""));
     target.append(h("tr", { "data-id": r.id }, name, tds, tot));
   };
-  const iss = w.rows.filter(r => r.type === "issue"), fixed = w.rows.filter(r => r.type === "task" && r.fixed), rest = w.rows.filter(r => r.type === "task" && !r.fixed);
+  // 0.8.4: 이슈 하위 업무는 이슈 묶음 안, 그 이슈 줄 바로 아래 (이슈 줄이 없으면 이슈 번호 순서 자리)
+  const subsAll = w.rows.filter(r => r.type === "task" && r.issueId);
+  const issOnly = w.rows.filter(r => r.type === "issue");
+  const withSubs = list => { const out = [], used = new Set(); for (const r of list) { if (r.type !== "issue") continue; out.push(r); for (const x of list) if (x.type === "task" && x.issueId === r.id) { out.push(x); used.add(x); } }
+    const rest2 = list.filter(x => x.type === "task" && !used.has(x)).sort((a, b) => String(a.issueNo).localeCompare(String(b.issueNo)));
+    for (const x of rest2) { const at = out.findIndex(y => String(y.type === "issue" ? y.no : y.issueNo) > String(x.issueNo)); at < 0 ? out.push(x) : out.splice(at, 0, x); }
+    return out; };
+  const iss = [...issOnly, ...subsAll], fixed = w.rows.filter(r => r.type === "task" && r.fixed), rest = w.rows.filter(r => r.type === "task" && !r.fixed && !r.issueId);
   const grp = (label, key, list, opts = {}) => {
     if (!list.length && !opts.always) return;
     const open = getPref("wk:" + key, !opts.closed);
@@ -802,7 +831,7 @@ async function renderWeek(box, uid, readonly, refreshAll) {
     if (opts.drag && !readonly) sortable(body, "tr[data-id]", async ids => { const all = [...ids, ...w.rows.filter(x => x.type === "task" && !x.fixed && !ids.includes(x.id)).map(x => x.id)]; await saveOrder(all); });
   };
   const tables = [];
-  grp("이슈", "iss", iss.filter(r => !r.done));
+  grp("이슈", "iss", withSubs(iss.filter(r => !r.done)));
   grp("업무", "task", rest.filter(r => !r.done), { always: true, drag: true });
   grp("기본 행 (회의 · 교육 · 휴가 · 조퇴)", "fix", fixed, { always: true });
   const byDone = (a, b) => String(b.doneAt || "").localeCompare(String(a.doneAt || "")) || (b.id - a.id);   // 0.7.1: 최신 완료가 위로
@@ -943,18 +972,18 @@ function noteInline(inp, r, date, hours, done) {
 }
 // 0.7.5: 날짜를 누르면 그날 한 일 (이슈 → 업무 → 기본 행) · ◀ ▶ · ← → 로 앞뒤 날짜 (불러온 기간 안)
 const logRows = w => [...w.rows.filter(r => r.type === "issue"), ...w.rows.filter(r => r.type === "task" && !r.fixed), ...w.rows.filter(r => r.type === "task" && r.fixed)];
-const rowLabel = r => r.type === "issue" ? [h("b", {}, r.no + " "), r.title] : r.title;
-const kindLabel = r => r.type === "issue" ? "이슈" : r.fixed ? "기본" : "업무";
+const rowLabel = r => r.type === "issue" ? [h("b", {}, r.no + " "), r.title] : r.issueId ? [h("b", {}, r.issueNo + " "), "└ ", r.title] : r.title;
+const kindLabel = r => r.type === "issue" ? "이슈" : r.issueId ? "하위" : r.fixed ? "기본" : "업무";
 const noteCell = (r, d) => r.texts?.[d] ? h("div", { class: "pre" }, r.texts[d]) : h("div", { class: "none", title: "한 일을 적지 않아 업무 제목을 보여 줍니다" }, r.title);
 const whoName = uid => (M.users.find(u => u.id === uid)?.name || "").trim();
 // 0.8.0 주간 한 일 양식 (요약 · 이슈 / 업무 / 기본 행 구역 · 시간 많은 순 · 비중 막대 · 모델 칩 · 한 일)
 // 0.8.2.1: 그날 한 일(날짜를 누르면 뜨는 창)도 같은 양식 — oneDay 이면 날짜 · 시간 없이 한 일만
 function wlView(rows, ds, tot, showSum, oneDay) {
   const sumOf = r => ds.reduce((b, d) => b + (r.hours[d] || 0), 0);
-  const secs = [["issue", "이슈", rows.filter(r => r.type === "issue")], ["task", "업무", rows.filter(r => r.type === "task" && !r.fixed)], ["base", "기본 행", rows.filter(r => r.type === "task" && r.fixed)]]
+  const secs = [["issue", "이슈", rows.filter(r => r.type === "issue" || r.issueId)], ["task", "업무", rows.filter(r => r.type === "task" && !r.fixed && !r.issueId)], ["base", "기본 행", rows.filter(r => r.type === "task" && r.fixed)]]
     .map(([k, t, l]) => [k, t, l.sort((a, b) => sumOf(b) - sumOf(a))]).filter(x => x[2].length);
   const secTot = l => l.filter(r => r.kind !== "휴가" && r.kind !== "조퇴").reduce((a, r) => a + sumOf(r), 0);
-  const iss = rows.filter(r => r.type === "issue"), tks = rows.filter(r => r.type === "task" && !r.fixed);
+  const iss = rows.filter(r => r.type === "issue" || r.issueId), tks = rows.filter(r => r.type === "task" && !r.fixed && !r.issueId);
   const item = (r, sec) => {
     const s = sumOf(r), pct = tot > 0 && r.kind !== "휴가" && r.kind !== "조퇴" ? Math.min(100, s / tot * 100) : 0;
     const ms = r.type === "task" ? (r.models?.length > 1 ? r.models : r.model ? [r.model] : []) : (r.model ? [r.model] : []);
@@ -1007,7 +1036,8 @@ async function periodLog(uid, from, mon) {
   const shift = n => { if (mon) { const d = new Date(w.from + "T00:00:00Z"); d.setUTCDate(1); d.setUTCMonth(d.getUTCMonth() + n); cur = d.toISOString().slice(0, 10); } else cur = addDays(w.from, 7 * n); load().catch(e => toast(e.message, true)); };
   const draw = () => {
     const ds = w.days.map(d => d.date);
-    const rows = logRows(w).filter(r => (flt === "all" || r.type === flt) && ds.some(d => r.hours[d] || r.texts?.[d]));
+    const kOf = r => r.type === "issue" || r.issueId ? "issue" : "task";   // 0.8.4: 하위 업무는 '이슈'로 거름
+    const rows = logRows(w).filter(r => (flt === "all" || kOf(r) === flt) && ds.some(d => r.hours[d] || r.texts?.[d]));
     const work = logRows(w).filter(r => r.kind !== "휴가" && r.kind !== "조퇴");
     const tot = work.reduce((a, r) => a + ds.reduce((b, d) => b + (r.hours[d] || 0), 0), 0);
     ttl.textContent = `${whoName(uid)} · ${mon ? `${w.from.slice(0, 4)}년 ${Number(w.from.slice(5, 7))}월` : `${dd(w.from)} ~ ${dd(w.to)}`} 한 일 · 합계 ${fmtH(tot)}h`;
@@ -1080,10 +1110,22 @@ async function taskModal(t0, readonly, after) {
   const cat = searchSel([["", "-"], ...M.categories.map(c => [c.name, c.name])], t.category, { disabled: dis });
   const sumIn = !isNew && t.assigned_by === M.user.id && t.user_id !== M.user.id ? h("input", { value: t.summary || "", maxLength: 200, placeholder: "간략한 요약 (받는 사람 팝업에 보임)" }) : null;
   const note = h("textarea", { disabled: dis }, t.note || "");
+  // 0.8.4: 이슈 하위 업무 — 이슈에 붙이면 그 이슈 아래 줄로 보이고 모델은 이슈 모델
+  const pickIss = !t.fixed && !readonly ? await api("GET", "/api/issues?scope=pick").catch(() => []) : [];
+  const issSel = t.fixed ? null : readonly ? h("span", {}, t.issue_id ? `${t.issue_no} ${t.issue_title}` : "-")
+    : searchSel([["", "- 이슈에 붙이지 않음"], ...(t.issue_id ? [[t.issue_id, `${t.issue_no} ${t.issue_title}`]] : []), ...pickIss.filter(i => i.id !== t.issue_id).map(i => [i.id, `${i.no} ${i.title} · ${i.model || "모델 없음"}`])], t.issue_id || "");
+  const issNote = h("div", { class: "small muted" });
+  const syncIss = () => {
+    if (!issSel || readonly || t.fixed_key === "5") return;
+    const v = Number(issSel.value) || 0, it = pickIss.find(i => i.id === v);
+    model.hidden = !!v; issNote.textContent = v ? `모델은 이슈 모델로 계산: ${it ? it.model || "모델 없음" : modelName(t.model_id) || "모델 없음"}` : "";
+  };
+  if (issSel && !readonly) issSel.addEventListener("change", e => { if (e.target === issSel) syncIss(); });
   const form = h("div", { class: "form" }, t.fixed && !readonly ? h("div", { class: "full help" }, "기본 행입니다. 이름 · 모델 · 분류 · 비고는 고칠 수 있고, 구분(기타 · 휴가 · 조퇴)은 계산에 쓰여 바꿀 수 없습니다.") : "", t.assigned_name ? h("div", { class: "full help" }, `${t.assigned_name} 이(가) 지정한 업무입니다.`, t.summary && t.assigned_by !== M.user.id ? h("div", { class: "pre", style: "margin-top:4px" }, h("b", {}, "요약  "), t.summary) : "") : "",
     ...(sumIn ? field("요약 (지정한 사람)", sumIn) : []),
-    ...field("구분", kind), ...field("모델", model), ...field("업무명", title), ...field("진행률 (통상)", prog),
+    ...field("구분", kind), ...(issSel ? field("이슈 (하위 업무)", issSel) : []), ...field("모델", h("div", {}, model, issNote)), ...field("업무명", title), ...field("진행률 (통상)", prog),
     ...field("시작일", st), ...field("목표 마감일", tg), ...field("실제 마감일", dn), ...field("중요도", imp), ...field("업무 분류", cat), ...field("비고", note));
+  syncIss();
   let body = form;
   // 새 업무: 날짜별 시간 · 그날 한 일을 같이 넣기 (이미 끝난 업무를 넣을 때 완료 탭을 다시 찾지 않도록)
   const hrows = [];
@@ -1109,6 +1151,8 @@ async function taskModal(t0, readonly, after) {
     const b = { kind: kind.value, ...(t.fixed_key === "5" ? {} : { models: model.value }), title: title.value, progress: kind.value === "통상" ? (prog.value === "" ? null : Number(prog.value)) : null,
       start: st.value, target: tg.value, done: dn.value, importance: imp.value, category: cat.value, note: note.value };
     if (sumIn) b.summary = sumIn.value;
+    const newIss = issSel && !readonly ? (Number(issSel.value) || null) : undefined;   // 0.8.4
+    if (newIss !== undefined) { b.issue_id = newIss; if (newIss) delete b.models; }
     if (isNew) {
       b.hours = [];
       for (const o of hrows) {
@@ -1120,8 +1164,9 @@ async function taskModal(t0, readonly, after) {
       await api("POST", "/api/tasks", b);
     } else {
       // 0.8.1: 모델을 바꾸면 빠진 모델로 나눠 둔 날의 나누기가 풀림 → 먼저 알림
-      if (b.models && t.split_dates?.length) {
-        const keep = b.models.map(Number);
+      const issM = newIss && newIss !== t.issue_id ? (pickIss.find(i => i.id === newIss)?.model_id ?? null) : undefined;
+      if ((b.models || issM !== undefined) && t.split_dates?.length) {
+        const keep = issM !== undefined ? [issM].filter(Boolean) : b.models.map(Number);
         const n = t.split_dates.filter(x => keep.length < 2 || x.models.some(m => !keep.includes(m))).length;
         if (n && !(await confirmBox(`모델을 바꾸면 모델별로 나눠 둔 ${n}일의 나누기가 풀립니다.\n그날 시간은 새 모델에 똑같이 나눠 계산되고, 한 일은 [모델] 표시와 함께 그대로 남습니다.\n계속할까요?`))) return false;
       }
@@ -1206,7 +1251,8 @@ async function pageIssues(scope) {
   const CARDS = [["open", "진행", i => !isDone(i)], ["late", "지연", i => !isDone(i) && i.sched.cls === "late", "late"], ["soon", "임박", i => !isDone(i) && i.sched.cls === "soon", "soon"],
     ["done", "완료", isDone], ["delay", "지연 사유 미입력", i => !isDone(i) && i.needDelay, "late"]];
   const load = async () => {
-    const qs = scope === "all" ? `scope=all${st.hidden ? "&hidden=1" : ""}` : `scope=part`;
+    const mPart = scope === "part" && M.perms.master ? (getPref("mPart", "") || M.parts[0] || "") : "";   // 0.8.4: 마스터 = 파트 고르기
+    const qs = scope === "all" ? `scope=all${st.hidden ? "&hidden=1" : ""}` : `scope=part${mPart ? "&part=" + encodeURIComponent(mPart) : ""}`;
     const all = await api("GET", `/api/issues?${qs}`);
     const nDone = all.filter(isDone).length;
     const inPart = all.filter(i => !st.part || i.part === st.part);
@@ -1216,7 +1262,8 @@ async function pageIssues(scope) {
     const mNames = [...new Set(byPart.map(i => i.model || ""))].sort((a, b) => !a ? 1 : !b ? -1 : a.localeCompare(b, "ko"));
     if (st.model && !mNames.includes(st.model === "-" ? "" : st.model)) st.model = "";
     const list = byPart.filter(i => !st.model || (i.model || "") === (st.model === "-" ? "" : st.model));
-    const head = h("div", { class: "row page-hd" }, h("h1", {}, scope === "all" ? "이슈 정리" : `우리 파트 이슈 (${M.perms.plPart})`, h("span", { class: "sub" }, `${list.length}건`)), h("div", { class: "spacer" }),
+    const head = h("div", { class: "row page-hd" }, h("h1", {}, scope === "all" ? "이슈 정리" : mPart ? "파트 이슈" : `우리 파트 이슈 (${M.perms.plPart})`, h("span", { class: "sub" }, `${list.length}건${mPart ? " · PL 화면과 같음" : ""}`)), h("div", { class: "spacer" }),
+      mPart ? sel(M.parts.map(p => [p, p]), mPart, { title: "볼 파트 (PL 화면)", onchange: e => { setPref("mPart", e.target.value); load(); } }) : "",
       scope === "all" ? sel([["", "모든 파트"], ...M.parts.map(p => [p, p])], st.part, { onchange: e => { st.part = e.target.value; load(); } }) : "",
       sel([["", `모든 모델 (${byPart.length})`], ...mNames.map(n => [n || "-", `${n || "모델 없음"} (${byPart.filter(i => (i.model || "") === n).length})`])], st.model, { onchange: e => { st.model = e.target.value; load(); } }),
       h("label", { class: "small chk" + (cf ? " dim" : "") }, h("input", { type: "checkbox", checked: st.done, disabled: !!cf, onchange: e => { st.done = e.target.checked; load(); } }), ` 완료 포함 (${nDone})`),
@@ -1315,9 +1362,9 @@ function issueActivity(i) {
     const m = i.members.find(x => x.user_id === uid);
     const logs = byUser[uid] || [];
     return h("div", { class: "card", style: "margin-bottom:10px" },
-      h("div", { class: "row" }, h("b", {}, userName(uid)), (() => { const pu = M.users.find(x => x.id === uid); const plm = !m && pu?.role === "pl" && pu.part === i.part; return badge(m ? "role" : plm ? "pl" : "warn", m?.role || (plm ? "PL 관리" : "담당 해제")); })(), h("span", { class: "muted small" }, `투입 ${fmtH(logs.reduce((a, l) => a + l.hours, 0))}h · 기록 ${logs.filter(l => l.text).length}건`)),
+      h("div", { class: "row" }, h("b", {}, userName(uid)), (() => { const pu = M.users.find(x => x.id === uid); const plm = !m && pu?.role === "pl" && pu.part === i.part; return badge(m ? "role" : plm ? "pl" : "warn", m?.role || (plm ? "PL 관리" : (i.subs || []).some(sb => sb.user_id === uid) || logs.some(l => l.sub) ? "하위 업무" : "담당 해제")); })(), h("span", { class: "muted small" }, `투입 ${fmtH(logs.reduce((a, l) => a + l.hours, 0))}h · 기록 ${logs.filter(l => l.text).length}건`)),
       h("div", { class: "small", style: "margin:6px 0" }, `할 일: ${m?.duty || "-"}  ·  분류: ${m?.category || "-"}`),
-      logs.length ? h("div", { class: "timeline" }, logs.slice(0, 30).map(l => h("div", { class: "it" }, h("div", { class: "d" }, `${l.date} · ${fmtH(l.hours)}h`), h("div", { class: "pre" }, l.text || h("span", { class: "muted" }, "(시간만)"))))) : h("div", { class: "muted small" }, "기록 없음"));
+      logs.length ? h("div", { class: "timeline" }, logs.slice(0, 30).map(l => h("div", { class: "it" }, h("div", { class: "d" }, `${l.date} · ${fmtH(l.hours)}h${l.sub ? ` · └ ${l.sub}` : ""}`), h("div", { class: "pre" }, l.text || h("span", { class: "muted" }, "(시간만)"))))) : h("div", { class: "muted small" }, "기록 없음"));
   }) : h("div", { class: "muted" }, "담당자가 없습니다."));
 }
 // 0.7.3: PPT 내보내기 — 연구소 표준용지 한 장 (넘치면 유첨 장). 고른 항목은 사람마다 기억 (기본 = 전부)
@@ -1402,6 +1449,13 @@ async function issueBoard(i0, after) {
     kv("발생일", i.occurred || "-"), kv("Target", [i.target || "-", " ", badge(i.sched.cls, i.sched.text)]), kv("단계", `${M.stages[(i.stage || 1) - 1] || ""} · ${Math.round(i.progress * 100)}%`),
     i.delay_reason || i.needDelay ? kv("지연 사유", i.needDelay ? badge("late", "입력 필요") : h("div", { class: "pre small" }, i.delay_reason)) : "",
     imgBox,
+    // 0.8.4: 하위 업무 (누르면 그 업무 · 관리하는 사람은 [+ 하위 업무 지정])
+    h("div", { class: "isubs" }, h("div", { class: "row" }, h("b", {}, `하위 업무 (${(i.subs || []).length})`), h("div", { class: "spacer" }),
+        i.canManage && !i.hidden && !(i.done || i.stage === 6) ? h("button", { class: "btn sm", onclick: () => { if (dirty()) return toast("칸에 쓴 내용을 먼저 저장해 주세요", true); close(); location.hash = `#/assign/issue/${i.id}`; } }, "+ 하위 업무 지정") : ""),
+      (i.subs || []).length ? h("table", { class: "isub-t small" }, h("tbody", {}, i.subs.map(sb => h("tr", { class: "click", title: "눌러서 업무 보기", onclick: () => taskModal({ id: sb.id }, false, after) },
+        h("td", {}, sb.title), h("td", { class: "nowrap" }, sb.uname), h("td", { class: "nowrap" }, sb.target || "-"),
+        h("td", { class: "nowrap c" }, sb.done || sb.progress === 100 ? badge("done", "완료") : `${sb.progress ?? 0}%`), h("td", { class: "num nowrap" }, fmtH(sb.h) + "h")))))
+        : h("div", { class: "muted small" }, i.canManage ? "업무 지정에서 '이슈 하위 업무'로 내려 줄 수 있습니다" : "없음")),
     h("div", { class: "row iside-btns" },
       can ? h("button", { class: "btn sm", onclick: async () => { if (dirty()) return toast("칸에 쓴 내용을 먼저 저장해 주세요", true); close(); await issueForm(i, after); } }, "정보 · 담당 고치기") : "",
       h("button", { class: "btn sm", onclick: () => { if (dirty()) return toast("칸에 쓴 내용을 먼저 저장해 주세요", true); pptDialog(i); } }, "PPT 내보내기"),
@@ -1605,7 +1659,7 @@ async function pageRecv() {
   const fin = t => t.done || t.progress === 100;
   const open = list.filter(t => !fin(t)), done = list.filter(fin).sort((a, b) => String(b.done || "").localeCompare(String(a.done || "")));
   const row = t => h("tr", { class: "click", onclick: async () => { if (t.flag) { try { await api("POST", "/api/dots/clear", { type: "task", id: t.id }); } catch {} } taskModal(t, false, pageRecv); } },
-    h("td", {}, t.flag ? h("i", { class: "ndot", title: "새로 지정됐거나 바뀐 업무" }) : "", h("b", {}, t.title), t.summary ? h("div", { class: "small muted" }, t.summary) : ""),
+    h("td", {}, t.flag ? h("i", { class: "ndot", title: "새로 지정됐거나 바뀐 업무" }) : "", t.issue_no ? h("span", { class: "ino-tag", title: t.issue_title }, t.issue_no) : "", h("b", {}, t.title), t.summary ? h("div", { class: "small muted" }, t.summary) : ""),
     h("td", {}, nameTag(t.assigned_name)), h("td", { class: "small" }, (t.models ? JSON.parse(t.models || "[]").map(modelName).join(" · ") : modelName(t.model_id)) || "공통"),
     h("td", { class: "c" }, t.target || "-"), h("td", { style: "width:120px" }, h("div", { class: "row" }, (t.progress ?? 0) + "%", h("div", { class: "bar" }, h("i", { style: `width:${t.progress || 0}%` })))),
     h("td", {}, fin(t) ? badge("done", `완료 ${t.done || ""}`.trim()) : badge(t.sched.cls, t.sched.text)), h("td", { class: "small muted pre" }, (t.note || "").slice(0, 80)));
@@ -1616,8 +1670,9 @@ async function pageRecv() {
 }
 
 // ── 업무 지정 (PL → 팀원 통상 업무) ──
-async function pageAssign() {
-  const [list, given] = await Promise.all([api("GET", "/api/assign"), M.perms.pl ? api("GET", "/api/assign/given").catch(() => []) : []]);
+async function pageAssign(preIssue = 0) {
+  const showGiven = M.perms.pl || M.perms.master;   // 0.8.4: 마스터도 '내가 일을 준 사람'
+  const [list, given, pick] = await Promise.all([api("GET", "/api/assign"), showGiven ? api("GET", "/api/assign/given").catch(() => []) : [], api("GET", "/api/issues?scope=pick&manage=1").catch(() => [])]);
   // 0.7.2: PL도 다른 파트 사람에게 지정 가능 (받는 사람 파트의 PL에게 🔔 알림) — 내 파트를 먼저 보여 줌
   const part = M.perms.admin ? "" : M.perms.plPart;
   const pOrd = p => (part && p === part ? -1 : M.parts.indexOf(p) < 0 ? 99 : M.parts.indexOf(p));
@@ -1630,30 +1685,45 @@ async function pageAssign() {
   const imp = sel(["", "상", "중", "하"], "", { class: "inp" }), cat = searchSel([["", "-"], ...M.categories.map(c => [c.name, c.name])], "");
   const summary = h("input", { class: "inp", maxLength: 200, placeholder: "간략한 요약 (받는 사람 팝업에 업무명 · 목표일과 함께 보임)" });
   const note = h("textarea", { class: "inp", rows: 3, placeholder: "할 일 · 참고 내용 (받는 사람 업무의 비고에 들어감)" });
+  // 0.8.4: [통상 업무] [이슈 하위 업무] — 하위 업무는 그 이슈 아래에 붙고 모델은 이슈 모델
+  let mode = preIssue && pick.some(i => i.id === preIssue) ? "sub" : "task";
+  const issSel = searchSel([["", pick.length ? "이슈 고르기 · 번호 · 이슈명 · 모델로 검색" : "하위 업무를 지정할 수 있는 진행 중 이슈가 없습니다"], ...pick.map(i => [i.id, `${i.no} ${i.title} · ${i.model || "모델 없음"}${i.part ? ` (${i.part})` : ""}`])], mode === "sub" ? preIssue : "");
+  const issRow = field("이슈", issSel), modelRow = field("모델", model);
+  const modeSeg = h("div", { class: "seg" }, [["task", "통상 업무"], ["sub", "이슈 하위 업무"]].map(([k, t]) => h("button", { type: "button", "data-k": k, onclick: () => { mode = k; drawMode(); } }, t)));
+  const drawMode = () => {
+    for (const b of modeSeg.children) b.classList.toggle("on", b.dataset.k === mode);
+    for (const el of issRow) el.hidden = mode !== "sub";
+    for (const el of modelRow) el.hidden = mode === "sub";
+    title.placeholder = mode === "sub" ? "할 일 (예: 오실로 파형 측정 · 정리)" : "업무명 (예: B모델 EMC 대책 회로 검토)";
+    titleLb.textContent = mode === "sub" ? "할 일" : "업무명";
+  };
+  const titleRow = field("업무명", title), titleLb = titleRow[0];
   const checks = [...lead2, ...people].map(u => ({ u, el: h("input", { type: "checkbox" }) }));
   const grps = [...(lead2.length ? [["임원 · 팀장", lead2, h("small", { class: "muted" }, " · 받는 사람의 '받은 업무'에 생김")]] : []),
     ...[...new Set(people.map(u => u.part))].map(pt => [pt || "파트 없음", people.filter(u => u.part === pt), part && pt !== part ? h("small", { class: "muted" }, " · 다른 파트 (그 파트 PL에게 알림)") : ""])];
-  const form = h("div", { class: "card" }, h("div", { class: "form" }, ...field("업무명", title), ...field("요약", summary), ...field("모델", model), ...field("시작일", st), ...field("목표 마감일", tg), ...field("중요도", imp), ...field("업무 분류", cat), ...field("할 일 · 비고", note),
+  const form = h("div", { class: "card" }, h("div", { class: "form" }, ...field("지정할 것", modeSeg), ...issRow, ...titleRow, ...field("요약", summary), ...modelRow, ...field("시작일", st), ...field("목표 마감일", tg), ...field("중요도", imp), ...field("업무 분류", cat), ...field("할 일 · 비고", note),
     ...field("받는 사람", h("div", {}, grps.map(([lb, us, nt]) => h("div", { class: "pick-grp" }, h("span", { class: "pick-pt" }, lb, nt),
       h("div", { class: "picks" }, checks.filter(c => us.includes(c.u)).map(c => h("label", { class: "pick" }, c.el, " ", c.u.name, isLeadRole(c.u.role) ? h("small", { class: "muted" }, ` (${roleKo[c.u.role]})`) : "")))))))),
     h("div", { class: "row", style: "margin-top:12px" }, h("button", { class: "btn pri", onclick: async () => {
       const ids = checks.filter(c => c.el.checked).map(c => c.u.id);
-      try { const r = await api("POST", "/api/assign", { user_ids: ids, title: title.value, models: model.value, start: st.value, target: tg.value, importance: imp.value, category: cat.value, note: note.value, summary: summary.value });
+      if (mode === "sub" && !issSel.value) return toast("하위 업무를 붙일 이슈를 고르세요", true);
+      try { const r = await api("POST", "/api/assign", { user_ids: ids, title: title.value, ...(mode === "sub" ? { issue_id: Number(issSel.value) } : { models: model.value }), start: st.value, target: tg.value, importance: imp.value, category: cat.value, note: note.value, summary: summary.value });
         toast(`${r.to.join(", ")} 에게 지정했습니다 (받는 사람 화면에 팝업으로 뜹니다)`); pageAssign(); } catch (e) { toast(e.message, true); }
-    } }, "지정하기"), h("span", { class: "muted small" }, "받은 사람의 '내 업무'에 통상 업무로 생기고, 화면 가운데 팝업(업무명 · 요약 · 목표일)과 빨간 점으로 알립니다. 받은 사람도 내용을 고칠 수 있습니다.")));
+    } }, "지정하기"), h("span", { class: "muted small" }, "받은 사람의 '내 업무'에 통상 업무로 생기고(이슈 하위 업무는 그 이슈 아래 줄), 화면 가운데 팝업(업무명 · 요약 · 목표일)과 빨간 점으로 알립니다. 받은 사람도 내용을 고칠 수 있습니다.")));
+  drawMode();
   const groups = {};
   for (const t of list) (groups[t.assign_group || t.id] = groups[t.assign_group || t.id] || []).push(t);
   const fin = t => t.done || t.progress === 100;
   const gl = Object.values(groups);
   const card = g => h("div", { class: "card", style: "margin-bottom:10px" },
-    h("div", { class: "row" }, h("b", {}, g[0].title), h("span", { class: "muted small" }, `${modelName(g[0].model_id) || "공통"} · 목표 ${g[0].target || "-"} · ${g[0].created?.slice(0, 10) || ""} 지정`)),
+    h("div", { class: "row" }, g[0].issue_no ? h("span", { class: "ino-tag", title: g[0].issue_title }, g[0].issue_no) : "", h("b", {}, g[0].title), h("span", { class: "muted small" }, `${g[0].issue_no ? "이슈 하위 업무 · " : ""}${modelName(g[0].model_id) || "공통"} · 목표 ${g[0].target || "-"} · ${g[0].created?.slice(0, 10) || ""} 지정`)),
     h("table", { style: "margin-top:8px" }, h("tbody", {}, g.map(t => h("tr", { class: "click", onclick: () => taskModal(t, false, pageAssign) }, h("td", { style: "width:140px" }, nameTag(t.uname)), h("td", { style: "width:110px" }, h("div", { class: "row" }, (t.progress ?? 0) + "%", h("div", { class: "bar" }, h("i", { style: `width:${t.progress || 0}%` })))),
       h("td", { style: "width:110px" }, badge(t.sched.cls, t.sched.text)), h("td", { class: "num", style: "width:80px" }, fmtH(t.total) + "h"), h("td", { class: "small muted" }, t.hidden ? "받은 사람이 삭제함" : t.notes ? `기록 ${t.notes}건` : ""))))));
   const openG = gl.filter(g => !g.every(fin)), doneG = gl.filter(g => g.every(fin));
-  const givenBox = M.perms.pl ? [h("h2", {}, "내가 일을 준 사람", h("span", { class: "sub" }, "진행 중인 지정 업무가 있거나, 우리 파트 진행 이슈의 담당인 사람 · 누르면 그 사람의 '내 업무'를 읽기 전용으로 봅니다")),
+  const givenBox = showGiven ? [h("h2", {}, "내가 일을 준 사람", h("span", { class: "sub" }, M.perms.master && !M.perms.pl ? "내가 지정한 진행 중 업무가 있는 사람 · 누르면 그 사람의 '내 업무'를 봅니다" : "진행 중인 지정 업무가 있거나, 우리 파트 진행 이슈의 담당인 사람 · 누르면 그 사람의 '내 업무'를 읽기 전용으로 봅니다")),
     given.length ? h("div", { class: "given" }, given.map(u => h("a", { class: "card person", href: `#/people/${u.id}` }, h("b", {}, u.name), h("div", { class: "muted small" }, [u.part, u.tasks ? `지정 업무 ${u.tasks}` : "", u.issues ? `이슈 ${u.issues}` : ""].filter(Boolean).join(" · ")))))
       : h("div", { class: "card muted" }, "지금 일을 주고 있는 사람이 없습니다.")] : [];
-  app().replaceChildren(h("h1", {}, "업무 지정", h("span", { class: "sub" }, "통상 업무를 내려줍니다" + (part ? ` · 다른 파트 사람에게 주면 그 파트 PL에게 알림이 갑니다` : ""))),
+  app().replaceChildren(h("h1", {}, "업무 지정", h("span", { class: "sub" }, "통상 업무 또는 이슈 하위 업무를 내려줍니다" + (part ? ` · 다른 파트 사람에게 주면 그 파트 PL에게 알림이 갑니다` : ""))),
     foldable("assign-form", "새 업무 지정", form, true), ...givenBox,
     h("h2", {}, "내가 지정한 업무", h("span", { class: "sub" }, `진행 ${openG.length} · 완료 ${doneG.length} · 사람을 누르면 그 업무 보기 · 고치기`)),
     ...(openG.length ? openG.map(card) : [h("div", { class: "card muted" }, "진행 중인 지정 업무가 없습니다.")]),
@@ -1981,6 +2051,12 @@ async function pageAdmin() {
       h("div", { class: "card", style: "max-width:720px" }, h("div", { class: "form" }, ...field("SMTP 서버", f.smtp_host), ...field("포트", f.smtp_port), ...field("보안", f.smtp_secure), ...field("계정", f.smtp_user), ...field("계정 비밀번호", f.smtp_pass), ...field("인증서 확인", f.smtp_tls_check), ...field("보내는 사람", f.mail_from), ...field("회사 메일 도메인", f.mail_domain)),
         h("div", { class: "row", style: "margin-top:12px" }, h("button", { class: "btn pri", onclick: async () => { const b = Object.fromEntries(Object.entries(f).map(([k, el]) => [k, el.value])); if (!b.smtp_pass) delete b.smtp_pass; try { await api("PUT", "/api/admin/mail", b); toast("저장했습니다"); } catch (e) { toast(e.message, true); } } }, "저장"),
           to, h("button", { class: "btn", onclick: async () => { try { await api("POST", "/api/admin/mail/test", { to: to.value.trim() }); toast("시험 메일을 보냈습니다"); } catch (e) { toast(e.message, true); } } }, "시험 메일 보내기"))));
+    // 0.8.4: 업무 지정 메일 — 서버 설정이 끝나고 시험 메일이 오면 켬
+    const ma = sel([["0", "보내지 않음"], ["1", "보냄"]], c.mail_assign), md = sel([["0", "꺼 둠 (본인이 내 정보에서 켬)"], ["1", "켜 둠 (본인이 끌 수 있음)"]], c.mail_assign_default), mc = sel([["0", "처음 지정할 때만"], ["1", "지정 + 변경 (제목 · 목표일 등)"]], c.mail_assign_change);
+    body.append(h("h2", {}, "업무 지정 메일"), h("div", { class: "card", style: "max-width:720px" },
+      h("div", { class: "help" }, "업무 · 이슈 하위 업무가 지정되면 받는 사람 회사 메일로도 알립니다 (사이트 팝업 · 🔔은 그대로). 위 메일 서버 설정과 시험 메일이 된 뒤에 켜세요. 메일이 안 나가도 사이트는 멈추지 않고 변경 기록에 '업무 메일 실패'로 남습니다."),
+      h("div", { class: "form" }, ...field("업무 지정 메일", ma), ...field("개인 설정 기본값", md), ...field("보내는 때", mc)),
+      h("div", { class: "row", style: "margin-top:12px" }, h("button", { class: "btn pri", onclick: async () => { try { await api("PUT", "/api/admin/mail", { mail_assign: ma.value, mail_assign_default: md.value, mail_assign_change: mc.value }); M = await api("GET", "/api/meta"); toast("저장했습니다"); } catch (e) { toast(e.message, true); } } }, "저장"))));
   }
   if (tab === "u") {
     M = await api("GET", "/api/meta");

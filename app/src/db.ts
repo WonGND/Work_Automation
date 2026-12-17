@@ -166,6 +166,8 @@ function migrate() {
   addCol("users", "role_until", "TEXT DEFAULT ''");
   addCol("users", "removed", "INTEGER DEFAULT 0");
   addCol("users", "removed_at", "TEXT DEFAULT ''");
+  // 0.8.4: 이슈 하위 업무 (업무가 이슈 아래에 붙음 · 시간은 업무 시간 표 그대로)
+  addCol("tasks", "issue_id", "INTEGER");
   db.exec(`CREATE TABLE IF NOT EXISTS notices (id INTEGER PRIMARY KEY, kind TEXT DEFAULT '공지', from_id INTEGER, title TEXT, body TEXT DEFAULT '', target TEXT DEFAULT '{}', target_label TEXT DEFAULT '',
       status TEXT DEFAULT 'sent', version TEXT DEFAULT '', created TEXT DEFAULT (datetime('now','localtime')), sent_at TEXT);
     CREATE TABLE IF NOT EXISTS notice_recv (notice_id INTEGER NOT NULL, user_id INTEGER NOT NULL, PRIMARY KEY (notice_id, user_id));`);
