@@ -799,3 +799,9 @@ body.mresizing,body.mresizing *{user-select:none!important}
 .isubs{margin-top:10px;padding-top:8px;border-top:1px solid var(--line)}
 .isub-t{width:100%;margin-top:4px}
 .isub-t td{padding:3px 4px;border-bottom:1px solid var(--line)}
+/* 0.8.5: 팀장 · 임원 내 업무 */
+.stat .v.bad{color:#c0392b}
+.tabs-row{align-items:flex-end;margin-top:14px}
+.tabs-row .tabs{margin-bottom:0;flex:1}
+td.ell{max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+tr.sub-row td{background:var(--bg2,#f7f8fa)}

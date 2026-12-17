@@ -98,7 +98,12 @@ function gaveWork(u: User, uid: number) {
     || !!q1(`SELECT 1 FROM issue_members im JOIN issues i ON i.id=im.issue_id JOIN models m ON m.id=i.model_id
              WHERE im.user_id=? AND m.part=? AND i.hidden=0 AND i.done IS NULL AND IFNULL(i.stage,1)<6`, uid, u.part);
 }
-function canSeeUser(u: User, uid: number) { return u.id === uid || isAdmin(u) || gaveWork(u, uid); }
+function canSeeUser(u: User, uid: number) {
+  if (u.id === uid) return true;
+  // 0.8.5: 팀장 · 임원 본인 업무는 본인 · 임원 · 마스터만 (팀장끼리 · PL은 못 봄 · 내가 지정한 업무는 따로 허용)
+  if (isLeadish(q1("SELECT role FROM users WHERE id=?", uid))) return u.role === "exec" || u.role === "master";
+  return isAdmin(u) || gaveWork(u, uid);
+}
 function partOfModel(modelId: number | null) { return modelId ? (q1("SELECT part FROM models WHERE id=?", modelId)?.part || "") : ""; }
 function canManageIssue(u: User, iss: any) { return isAdmin(u) || (isPL(u) && partOfModel(iss.model_id) === u.part); }
 function membersOf(issueId: number) { return q("SELECT m.*, u.name FROM issue_members m JOIN users u ON u.id=m.user_id WHERE issue_id=? ORDER BY CASE m.role WHEN '정' THEN 0 WHEN '부1' THEN 1 ELSE 2 END", issueId); }
@@ -194,7 +199,8 @@ function taskOut(t: any) {
   const by = t.assigned_by ? q1("SELECT name FROM users WHERE id=?", t.assigned_by)?.name || "" : "";
   const notes = q1("SELECT COUNT(*) n FROM task_notes WHERE task_id=? AND text<>''", t.id)?.n || 0;
   const iss = t.issue_id ? q1("SELECT no, title FROM issues WHERE id=?", t.issue_id) : null;   // 0.8.4: 이슈 하위 업무
-  return { ...t, total: h, assigned_name: by, notes, issue_no: iss?.no || "", issue_title: iss?.title || "", sched: t.kind === "통상" ? scheduleState(t.target, t.done, fin) : { cls: "", text: "" } };
+  const last = q1("SELECT date, text FROM task_notes WHERE task_id=? AND text<>'' ORDER BY date DESC LIMIT 1", t.id);   // 0.8.5: 최근 진척(한 일)
+  return { ...t, total: h, assigned_name: by, notes, issue_no: iss?.no || "", issue_title: iss?.title || "", last_note: last ? `${last.date.slice(5).replace("-", "/")} ${last.text}` : "", sched: t.kind === "통상" ? scheduleState(t.target, t.done, fin) : { cls: "", text: "" } };
 }
 // 요청을 보낼 수 있는 사람: 마스터 · 팀장 · 임원 · 우리 파트 PL (나 제외)
 function reqTargets(me: User) {
@@ -554,7 +560,8 @@ export async function handle(req: Request, url: URL): Promise<Response> {
     return json(q(`SELECT * FROM tasks WHERE user_id=? ${hid ? "" : "AND hidden=0"} ORDER BY hidden, fixed, (done IS NOT NULL OR progress=100), ord, id`, uid).map(taskOut));
   }
   if (p === "/api/tasks" && m === "POST") {
-    if (!hasSheet(me)) err(403, NOPERM);
+    if (!hasSheet(me) && !isLeadish(me)) err(403, NOPERM);   // 0.8.5: 팀장 · 임원도 내 업무 추가 (시간 없이)
+    if (!hasSheet(me)) delete body.hours;
     const v = checkTaskInput(body, true);
     const hrs: { date: string; hours: number; text: string }[] = [];
     for (const x of Array.isArray(body.hours) ? body.hours.slice(0, 62) : []) {
@@ -686,6 +693,27 @@ export async function handle(req: Request, url: URL): Promise<Response> {
     if (!isAdmin(me) && !isPL(me)) err(403, "볼 수 없습니다");
     const rows = q(`SELECT t.*, u.name uname FROM tasks t JOIN users u ON u.id=t.user_id WHERE t.assigned_by=? ORDER BY t.id DESC`, me.id).map((t: any) => ({ ...taskOut(t), uname: t.uname }));
     return json(rows);
+  }
+  // 0.8.5: 팀장 · 임원 내 업무 (탭: 내 업무 · 받은 업무 · 내가 준 업무) — 시간 입력 없음 · 업무로드 제외
+  if (p === "/api/mywork" && m === "GET") {
+    const ord = "ORDER BY (done IS NOT NULL OR IFNULL(progress,0)=100), IFNULL(target,'9999-12-31'), id DESC";
+    const mine = q(`SELECT * FROM tasks WHERE user_id=? AND hidden=0 AND IFNULL(fixed_key,'')='' AND (assigned_by IS NULL OR assigned_by=?) ${ord}`, me.id, me.id).map(taskOut);
+    const recv = q(`SELECT * FROM tasks WHERE user_id=? AND hidden=0 AND assigned_by IS NOT NULL AND assigned_by<>? ${ord}`, me.id, me.id).map(taskOut);
+    const given = q(`SELECT t.*, u.name uname, u.role urole FROM tasks t JOIN users u ON u.id=t.user_id WHERE t.assigned_by=? AND t.user_id<>? AND t.hidden=0 ${ord.replace(/\b(done|progress|target|id)\b/g, "t.$1")}`, me.id, me.id)
+      .map((t: any) => ({ ...taskOut(t), uname: t.uname, urole: t.urole }));
+    return json({ mine, recv, given });
+  }
+  // 0.8.5: 진척 기록 (시간 없이 날짜별 한 줄 · 같은 날은 고침 · 비우면 지움)
+  const mtn = p.match(/^\/api\/tasks\/(\d+)\/note$/);
+  if (mtn && m === "POST") {
+    const t = q1("SELECT * FROM tasks WHERE id=?", Number(mtn[1])); if (!t) err(404, "없는 업무입니다");
+    if (!canEditTask(me, t)) err(403, "본인 업무만 고칠 수 있습니다");
+    const d = dOrNull(body.date) || today(); const text = str(body.text, 500).trim();
+    if (text) run("INSERT INTO task_notes(task_id,date,text) VALUES(?,?,?) ON CONFLICT(task_id,date) DO UPDATE SET text=excluded.text, updated=datetime('now','localtime')", t.id, d, text);
+    else if (!q1("SELECT 1 FROM task_hours WHERE task_id=? AND date=? AND hours>0", t.id, d)) run("DELETE FROM task_notes WHERE task_id=? AND date=?", t.id, d);
+    else run("UPDATE task_notes SET text='' WHERE task_id=? AND date=?", t.id, d);
+    if (t.assigned_by && t.assigned_by !== me.id && t.user_id === me.id) run("UPDATE tasks SET updated=datetime('now','localtime') WHERE id=?", t.id);
+    return json({ ok: true, notes_list: q("SELECT n.date, n.text, IFNULL(h.hours,0) hours FROM task_notes n LEFT JOIN task_hours h ON h.task_id=n.task_id AND h.date=n.date WHERE n.task_id=? AND n.text<>'' ORDER BY n.date DESC", t.id) });
   }
   // 0.8.3: 받은 업무 (팀장 · 임원이 지정받은 업무 · 시간 입력 없음)
   if (p === "/api/recv" && m === "GET") {

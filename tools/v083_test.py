@@ -102,7 +102,7 @@ if STEP == "1":
     st, d = e1.req("PUT", f"/api/tasks/{tid}", {"title": "임원→임원·팀장 지시", "summary": "요약B"})
     check("지정한 임원이 요약 고침", st == 200 and d.get("summary") == "요약B", d)
     st, d = e2.req("POST", "/api/tasks", {"kind": "통상", "title": "직접 추가"})
-    check("임원은 내 업무 직접 추가 안 됨 (화면 없음)", st == 403, d)
+    check("임원도 내 업무 직접 추가 됨 (0.8.5부터)", st == 200 and not d.get("total"), d)
     # 이슈 담당 불가
     iss = adm.req("GET", "/api/issues")[1]; iss = iss if isinstance(iss, list) else iss.get("list", [])
     if iss:
