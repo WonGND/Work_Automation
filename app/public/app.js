@@ -570,7 +570,7 @@ async function route() {
     if (hs === "#/dash") return pageDash();
     if (hs === "#/summary" || (hs === "#/registry" && !M.perms.admin)) { location.hash = M.perms.admin ? "#/registry" : M.perms.pl ? "#/part" : "#/myissues"; return; }   // 0.7.2: 이슈 요약은 이슈 정리로 합침 · 권한 없으면 볼 수 있는 이슈 화면으로
     if (hs === "#/registry") return pageIssues("all");
-    if ((m = hs.match(/^#\/people(?:\/(\d+))?$/))) return pagePeople(m[1] ? Number(m[1]) : 0);
+    if ((m = hs.match(/^#\/people(?:\/(\d+)(?:\/(mine|recv|given))?)?$/))) return pagePeople(m[1] ? Number(m[1]) : 0, m[2] || "");
     if (hs === "#/master") return pageMaster();
     if (hs === "#/admin") return pageAdmin();
     if (hs === "#/requests") return pageRequests();
@@ -1141,7 +1141,8 @@ async function taskModal(t0, readonly, after) {
   }
   if (!isNew) {
     // 0.8.5: 팀장 · 임원 본인 업무 = 시간 없이 날짜별 진척 한 줄 (같은 날은 고침)
-    const noHrs = !M.perms.sheet && t.user_id === M.user.id;
+    const owU = M.users.find(u => u.id === t.user_id);   // 0.8.5.1: 업무 주인이 팀장 · 임원이면 시간 없는 진척 기록 (보는 사람이 누구든)
+    const noHrs = owU ? isLeadRole(owU.role) : (!M.perms.sheet && t.user_id === M.user.id);
     const tl = h("div", {});
     const drawTl = list => tl.replaceChildren(list.length ? h("div", { class: "timeline" }, list.map(n => h("div", { class: "it" }, h("div", { class: "d" }, n.hours ? `${n.date} · ${fmtH(n.hours)}h` : n.date), h("div", { class: "pre" }, n.text)))) : h("div", { class: "muted" }, "아직 기록이 없습니다"));
     drawTl(t.notes_list);
@@ -1149,8 +1150,8 @@ async function taskModal(t0, readonly, after) {
     const addNote = async () => { if (!nt.value.trim()) return toast("진척 내용을 적어 주세요", true); try { const r = await api("POST", `/api/tasks/${t.id}/note`, { date: nd.value, text: nt.value }); t.notes_list = r.notes_list; drawTl(r.notes_list); nt.value = ""; toast("기록했습니다"); after?.(); } catch (e) { toast(e.message, true); } };
     nt.addEventListener("keydown", e => { if (e.key === "Enter" && !e.ctrlKey && !e.isComposing) { e.preventDefault(); addNote(); } });
     const log = noHrs ? h("div", {},
-        h("div", { class: "muted small", style: "margin-bottom:8px" }, "시간 없이 날짜별로 진척을 한 줄씩 남깁니다 · 같은 날에 다시 쓰면 고쳐집니다"),
-        t.canEdit ? h("div", { class: "row no-dirty", style: "margin-bottom:10px;gap:6px" }, nd, nt, h("button", { type: "button", class: "btn", onclick: addNote }, "기록")) : "", tl)
+        h("div", { class: "muted small", style: "margin-bottom:8px" }, readonly ? "날짜별 진척 기록 (보기 전용)" : "시간 없이 날짜별로 진척을 한 줄씩 남깁니다 · 같은 날에 다시 쓰면 고쳐집니다"),
+        !readonly ? h("div", { class: "row no-dirty", style: "margin-bottom:10px;gap:6px" }, nd, nt, h("button", { type: "button", class: "btn", onclick: addNote }, "기록")) : "", tl)
       : h("div", {},
       h("div", { class: "muted small", style: "margin-bottom:8px" }, `투입 합계 ${fmtH(t.total)}h · 기록 ${t.notes_list.length}건 · 시간 입력 표의 ✎에서 그날 한 일을 씁니다`),
       t.notes_list.length ? h("div", { class: "timeline" }, t.notes_list.map(n => h("div", { class: "it" }, h("div", { class: "d" }, `${n.date} · ${fmtH(n.hours)}h`), h("div", { class: "pre" }, n.text)))) : h("div", { class: "muted" }, "아직 기록이 없습니다."),
@@ -1663,10 +1664,12 @@ async function pageRequests() {
 }
 
 // ── 0.8.5: 팀장 · 임원 내 업무 — 탭 [내 업무] [받은 업무] [내가 준 업무] · 시간 없이 진행률 · 진척 기록 ──
-async function pageLeadWork(tab0) {
-  const d = await api("GET", "/api/mywork");
-  dotSeen("me");
-  const tab = ["mine", "recv", "given"].includes(tab0) ? tab0 : getPref("lwTab", "mine");
+async function pageLeadWork(tab0, vuid = 0) {
+  // 0.8.5.1: vuid = 다른 팀장 · 임원 업무 보기 (사람별에서 · 보기 전용)
+  const view = !!vuid && vuid !== M.user.id, vu = view ? M.users.find(u => u.id === vuid) : null;
+  const d = await api("GET", "/api/mywork" + (view ? "?uid=" + vuid : ""));
+  if (!view) dotSeen("me");
+  const tab = ["mine", "recv", "given"].includes(tab0) ? tab0 : view ? "mine" : getPref("lwTab", "mine");
   const fin = t => !!t.done || t.progress === 100;
   const wkEnd = (() => { const x = new Date(M.today + "T00:00:00"); x.setDate(x.getDate() + (7 - (x.getDay() || 7))); return x.toISOString().slice(0, 10); })();
   const own = [...d.mine, ...d.recv].filter(t => !fin(t));
@@ -1676,9 +1679,9 @@ async function pageLeadWork(tab0) {
   const prog = t => h("div", { class: "row", style: "gap:6px" }, `${t.progress ?? 0}%`, h("div", { class: "bar" }, h("i", { style: `width:${t.progress || 0}%` })));
   const state = t => fin(t) ? badge("done", `완료 ${t.done || ""}`.trim()) : badge(t.sched.cls, t.sched.text);
   const imp = t => t.importance === "상" ? badge("late", "상") : t.importance ? h("span", { class: "muted small" }, t.importance) : "";
-  const reload = () => pageLeadWork(tab);
+  const reload = () => pageLeadWork(tab, vuid);
   const ttl = t => h("td", {}, t.flag ? h("i", { class: "ndot" }) : "", t.issue_no ? h("span", { class: "ino-tag", title: t.issue_title }, t.issue_no) : "", h("b", {}, t.title), t.summary ? h("div", { class: "small muted" }, t.summary) : "");
-  const open = async t => { if (t.flag) { try { await api("POST", "/api/dots/clear", { type: "task", id: t.id }); } catch {} } taskModal(t, false, reload); };
+  const open = async t => { if (view) return taskModal(t, true, reload); if (t.flag) { try { await api("POST", "/api/dots/clear", { type: "task", id: t.id }); } catch {} } taskModal(t, false, reload); };
   const per = t => `${t.start ? t.start.slice(5).replace("-", "/") : ""} ~ ${t.target ? t.target.slice(5).replace("-", "/") : ""}`;
   const tblOf = (rows, mk, heads) => rows.length ? h("div", { class: "tbl" }, h("table", {}, h("thead", {}, h("tr", {}, heads.map(x => h("th", {}, x)))), h("tbody", {}, rows.map(mk)))) : h("div", { class: "card muted" }, "없습니다.");
   const myRow = t => h("tr", { class: "click", onclick: () => open(t) }, h("td", { class: "c" }, imp(t)), ttl(t), ...(tab === "recv" ? [h("td", {}, nameTag(t.assigned_name))] : []), h("td", { class: "nowrap" }, per(t)), h("td", { style: "width:130px" }, prog(t)), h("td", {}, state(t)), h("td", { class: "small muted ell", title: t.last_note }, t.last_note || (t.note || "").slice(0, 40)));
@@ -1702,11 +1705,13 @@ async function pageLeadWork(tab0) {
   const list = tab === "given" ? d.given : tab === "recv" ? d.recv : d.mine;
   const body = tab === "given" ? [gTbl(gOpen), gFin.length ? foldable("lw-given-done", `완료한 지정 업무 (${gFin.length})`, gTbl(gFin), false) : ""]
     : [tblOf(list.filter(t => !fin(t)), myRow, myHeads), list.some(fin) ? foldable("lw-" + tab + "-done", `완료 (${list.filter(fin).length})`, tblOf(list.filter(fin), myRow, myHeads), false) : ""];
-  const tabBtn = (k, lb, n) => h("button", { class: tab === k ? "on" : "", onclick: () => { setPref("lwTab", k); location.hash = "#/me/" + k; } }, `${lb} ${n}`);
-  app().replaceChildren(h("h1", {}, "내 업무", h("span", { class: "sub" }, "시간 입력 없음 · 업무로드 계산에 들어가지 않음 · 줄을 누르면 진행률 · 완료일 · 진척 기록")),
-    h("div", { class: "cards" }, card("진행 중", own.length), card("이번 주 마감", week), card("지연", late, late ? "bad" : ""), card("내가 준 업무 완료", d.given.length ? `${gDone} / ${d.given.length} · ${Math.round(gDone / d.given.length * 100)}%` : "-")),
-    h("div", { class: "row tabs-row" }, h("div", { class: "tabs" }, tabBtn("mine", "내 업무", d.mine.filter(t => !fin(t)).length), tabBtn("recv", "받은 업무", d.recv.filter(t => !fin(t)).length), tabBtn("given", "내가 준 업무", d.given.filter(t => !fin(t)).length)),
-      h("div", { class: "spacer" }), tab === "mine" ? h("button", { class: "btn pri", onclick: () => taskModal(null, false, reload) }, "+ 업무 추가") : tab === "given" ? h("a", { class: "btn", href: "#/assign" }, "업무 지정하기") : ""),
+  const tabBtn = (k, lb, n) => h("button", { class: tab === k ? "on" : "", onclick: () => { if (view) { location.hash = `#/people/${vuid}/${k}`; return; } setPref("lwTab", k); location.hash = "#/me/" + k; } }, `${lb} ${n}`);
+  const who = view ? (vu ? vu.name : "") : "";
+  app().replaceChildren(view ? h("div", { class: "muted small", style: "margin-bottom:6px" }, h("a", { href: "#/people" }, "← 사람별")) : "",
+    h("h1", {}, view ? `${who} 업무` : "내 업무", h("span", { class: "sub" }, view ? "보기 전용 · 고치기와 진척 기록은 본인만 합니다" : "시간 입력 없음 · 업무로드 계산에 들어가지 않음 · 줄을 누르면 진행률 · 완료일 · 진척 기록")),
+    h("div", { class: "cards" }, card("진행 중", own.length), card("이번 주 마감", week), card("지연", late, late ? "bad" : ""), card(view ? "준 업무 완료" : "내가 준 업무 완료", d.given.length ? `${gDone} / ${d.given.length} · ${Math.round(gDone / d.given.length * 100)}%` : "-")),
+    h("div", { class: "row tabs-row" }, h("div", { class: "tabs" }, tabBtn("mine", view ? "본인 업무" : "내 업무", d.mine.filter(t => !fin(t)).length), tabBtn("recv", "받은 업무", d.recv.filter(t => !fin(t)).length), tabBtn("given", view ? "준 업무" : "내가 준 업무", d.given.filter(t => !fin(t)).length)),
+      h("div", { class: "spacer" }), view ? "" : tab === "mine" ? h("button", { class: "btn pri", onclick: () => taskModal(null, false, reload) }, "+ 업무 추가") : tab === "given" ? h("a", { class: "btn", href: "#/assign" }, "업무 지정하기") : ""),
     ...body);
 }
 
@@ -1858,12 +1863,15 @@ async function pageSummary() {
 }
 
 // ── 사람별 ──
-async function pagePeople(uid) {
-  if (uid) return pageMe(uid, M.user.id !== uid);
+async function pagePeople(uid, tab) {
+  if (uid) { const pu = M.users.find(u => u.id === uid); if (pu && isLeadRole(pu.role) && uid !== M.user.id) return pageLeadWork(tab || "mine", uid); return pageMe(uid, M.user.id !== uid); }
   const list = M.users.filter(u => !isLeadRole(u.role) && u.active && !u.gone);
+  // 0.8.5.1: 임원 · 팀장 묶음 — 마스터는 임원 · 팀장, 임원은 팀장만 (보기 전용)
+  const leads = M.user.role === "master" || M.user.role === "exec" ? M.users.filter(u => u.active && !u.gone && u.id !== M.user.id && (M.user.role === "master" ? isLeadRole(u.role) : u.role === "lead")).sort((a, b) => (a.role === "exec" ? 0 : 1) - (b.role === "exec" ? 0 : 1) || a.ord - b.ord) : [];
   const parts = [...M.parts.filter(p => list.some(u => u.part === p)), ...(list.some(u => !M.parts.includes(u.part)) ? [""] : [])];
   const card = u => h("a", { class: "card person", href: `#/people/${u.id}` }, h("b", {}, u.name), h("div", { class: "muted small" }, roleKo[u.role] + (u.joined && u.joined > M.today ? ` · ${u.joined} 입사` : "")));
   app().replaceChildren(h("h1", {}, "사람별", h("span", { class: "sub" }, `${list.length}명`)),
+    leads.length ? h("div", { style: "margin-bottom:14px" }, h("div", { class: "part-hd" }, "임원 · 팀장", h("span", { class: "muted small" }, ` ${leads.length}명 · 보기 전용`)), h("div", { class: "part-cols" }, leads.map(u => h("div", { class: "part-col" }, card(u))))) : "",
     h("div", { class: "part-cols" }, parts.map(p => { const us = list.filter(u => p ? u.part === p : !M.parts.includes(u.part));
       return h("div", { class: "part-col" }, h("div", { class: "part-hd" }, p || "파트 없음", h("span", { class: "muted small" }, ` ${us.length}명`)), ...us.map(card)); })));
 }

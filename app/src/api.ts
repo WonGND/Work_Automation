@@ -696,10 +696,17 @@ export async function handle(req: Request, url: URL): Promise<Response> {
   }
   // 0.8.5: 팀장 · 임원 내 업무 (탭: 내 업무 · 받은 업무 · 내가 준 업무) — 시간 입력 없음 · 업무로드 제외
   if (p === "/api/mywork" && m === "GET") {
+    // 0.8.5.1: ?uid= 로 다른 팀장 · 임원 업무 보기 (보기 전용 · 임원 · 마스터만)
+    const vu = Number(url.searchParams.get("uid") || 0);
+    if (vu && vu !== me.id) {
+      const tu = q1("SELECT id, role FROM users WHERE id=?", vu);
+      if (!tu || !isLeadish(tu) || !canSeeUser(me, vu)) err(403, "볼 수 없는 사람입니다");
+    }
+    const uid = vu || me.id;
     const ord = "ORDER BY (done IS NOT NULL OR IFNULL(progress,0)=100), IFNULL(target,'9999-12-31'), id DESC";
-    const mine = q(`SELECT * FROM tasks WHERE user_id=? AND hidden=0 AND IFNULL(fixed_key,'')='' AND (assigned_by IS NULL OR assigned_by=?) ${ord}`, me.id, me.id).map(taskOut);
-    const recv = q(`SELECT * FROM tasks WHERE user_id=? AND hidden=0 AND assigned_by IS NOT NULL AND assigned_by<>? ${ord}`, me.id, me.id).map(taskOut);
-    const given = q(`SELECT t.*, u.name uname, u.role urole FROM tasks t JOIN users u ON u.id=t.user_id WHERE t.assigned_by=? AND t.user_id<>? AND t.hidden=0 ${ord.replace(/\b(done|progress|target|id)\b/g, "t.$1")}`, me.id, me.id)
+    const mine = q(`SELECT * FROM tasks WHERE user_id=? AND hidden=0 AND IFNULL(fixed_key,'')='' AND (assigned_by IS NULL OR assigned_by=?) ${ord}`, uid, uid).map(taskOut);
+    const recv = q(`SELECT * FROM tasks WHERE user_id=? AND hidden=0 AND assigned_by IS NOT NULL AND assigned_by<>? ${ord}`, uid, uid).map(taskOut);
+    const given = q(`SELECT t.*, u.name uname, u.role urole FROM tasks t JOIN users u ON u.id=t.user_id WHERE t.assigned_by=? AND t.user_id<>? AND t.hidden=0 ${ord.replace(/\b(done|progress|target|id)\b/g, "t.$1")}`, uid, uid)
       .map((t: any) => ({ ...taskOut(t), uname: t.uname, urole: t.urole }));
     return json({ mine, recv, given });
   }
