@@ -175,6 +175,8 @@ function migrate() {
   db.exec(`CREATE TABLE IF NOT EXISTS requests (id INTEGER PRIMARY KEY, from_id INTEGER NOT NULL, to_id INTEGER NOT NULL, text TEXT NOT NULL,
     status TEXT DEFAULT '대기', reply TEXT DEFAULT '', created TEXT DEFAULT (datetime('now','localtime')), updated TEXT DEFAULT (datetime('now','localtime')), hidden_from INTEGER DEFAULT 0, hidden_to INTEGER DEFAULT 0);
     CREATE INDEX IF NOT EXISTS ix_req_to ON requests(to_id, status);`);
+  addCol("notices", "deleted_at", "TEXT DEFAULT ''");   // 0.8.6: 공지 삭제 (지운 것은 숨김 · 마스터가 되살림) — notices 표를 만든 뒤에
+  addCol("notices", "deleted_by", "INTEGER");
 }
 
 // 알림 (우상단 🔔)

@@ -16,6 +16,6 @@ o["fp_logs"] = fp("select issue_id,user_id,date,hours,text from issue_logs order
 o["fp_notes"] = fp("select task_id,date,text from task_notes order by task_id,date")
 o["fp_models"] = fp("select id,name,part,grade,phase,customer,sop,active,ord from models order by id")
 o["fp_users"] = fp("select id,login,name,title,part,role,pw,active,email,joined,left_on from users order by id")
-o["fp_settings"] = fp("select key,value from settings where key not in ('last_version','last_backup','daily_backup','miss_daily','miss_week') order by key")
+o["fp_settings"] = fp("select key,value from settings where key not in ('last_version','last_backup','daily_backup','miss_daily','miss_week') and key not like 'holiday_remind_%' order by key")
 json.dump(o, open(sys.argv[2], "w", encoding="utf-8"), ensure_ascii=False, indent=1)
 print({k: v for k, v in o.items() if k.startswith(("n_", "sum_"))})

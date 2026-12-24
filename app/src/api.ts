@@ -5,6 +5,7 @@ import { sendMail, mailReady } from "./mail";
 import { ctx, personStats, periodRange, today, addDays, scheduleState, num, isWorkday, dow, weightOf, taskModels } from "./calc";
 import { ensureFixedRows, importWork, FIXED_ORDER } from "./seed";
 import { missReminder } from "./remind";
+import { KR_HOLIDAYS } from "./holidays";
 import { join } from "node:path";
 import { existsSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { buildPptx, pptName, type PptIssue } from "./pptx";
@@ -795,7 +796,9 @@ export async function handle(req: Request, url: URL): Promise<Response> {
     const list = q(`SELECT n.*, (SELECT name FROM users WHERE id=n.from_id) from_name, (SELECT COUNT(*) FROM notice_recv r WHERE r.notice_id=n.id) recv_n FROM notices n
       WHERE n.status='sent' AND (${adm ? "1" : "0"} OR EXISTS (SELECT 1 FROM notice_recv r WHERE r.notice_id=n.id AND r.user_id=?)) ORDER BY n.sent_at DESC, n.id DESC LIMIT 200`, me.id);
     const drafts = me.role === "master" ? q("SELECT * FROM notices WHERE status='draft' ORDER BY id DESC") : [];
-    return json({ list: list.map((n: any) => ({ ...n, target: undefined, target_label: adm ? n.target_label : "", recv_n: adm ? n.recv_n : undefined })), drafts, canSend: adm });
+    // 0.8.6: 지운 공지 (마스터만 · 되살리기)
+    const deleted = me.role === "master" ? q(`SELECT n.id, n.kind, n.title, n.sent_at, n.deleted_at, (SELECT name FROM users WHERE id=n.from_id) from_name, (SELECT name FROM users WHERE id=n.deleted_by) del_name FROM notices n WHERE n.status='deleted' ORDER BY n.deleted_at DESC LIMIT 100`) : [];
+    return json({ list: list.map((n: any) => ({ ...n, target: undefined, target_label: adm ? n.target_label : "", recv_n: adm ? n.recv_n : undefined, canDel: me.role === "master" || n.from_id === me.id })), drafts, deleted, canSend: adm });
   }
   if (p === "/api/notices" && m === "POST") {
     if (!isAdmin(me)) err(403, "공지는 마스터 · 팀장만 보낼 수 있습니다");
@@ -822,12 +825,25 @@ export async function handle(req: Request, url: URL): Promise<Response> {
     return json({ ok: true, id: nid, sent: ids.length, label });
   }
   const mnt = p.match(/^\/api\/notices\/(\d+)$/);
-  if (mnt && m === "DELETE") {   // 초안 버리기 (보낸 공지는 지우지 않음)
-    if (me.role !== "master") err(403, "마스터만 할 수 있습니다");
+  if (mnt && m === "DELETE") {   // 초안 버리기 · 0.8.6: 보낸 공지 삭제 (마스터 · 보낸 사람 · 숨김만 하고 되살릴 수 있음)
     const d = q1("SELECT * FROM notices WHERE id=?", Number(mnt[1])); if (!d) err(404, "없는 공지입니다");
-    if (d.status !== "draft") err(400, "보낸 공지는 지울 수 없습니다");
+    if (d.status === "sent") {
+      if (me.role !== "master" && d.from_id !== me.id) err(403, "공지는 보낸 사람 · 마스터만 지웁니다");
+      run("UPDATE notices SET status='deleted', deleted_at=datetime('now','localtime'), deleted_by=? WHERE id=?", me.id, d.id);
+      run("UPDATE notifs SET ack=1 WHERE pop=1 AND ack=0 AND (data LIKE ? OR data LIKE ?)", `%"notice_id":${d.id}}%`, `%"notice_id":${d.id},%`);   // 아직 안 본 팝업은 닫음
+      audit(me.id, "공지 삭제", d.title, ""); return json({ ok: true });
+    }
+    if (me.role !== "master") err(403, "마스터만 할 수 있습니다");
+    if (d.status !== "draft") err(400, "이미 지운 공지입니다");
     run("DELETE FROM notices WHERE id=?", d.id); audit(me.id, "버전 공지 초안 버림", d.title, "");
     run("UPDATE notifs SET ack=1, read=1 WHERE pop=1 AND ack=0 AND data LIKE ?", `%"draft_id":${d.id}%`);
+    return json({ ok: true });
+  }
+  const mnr = p.match(/^\/api\/notices\/(\d+)\/restore$/);
+  if (mnr && m === "POST") {   // 0.8.6: 지운 공지 되살리기 (마스터) — 팝업은 다시 띄우지 않음
+    if (me.role !== "master") err(403, "마스터만 할 수 있습니다");
+    const d = q1("SELECT * FROM notices WHERE id=? AND status='deleted'", Number(mnr[1])); if (!d) err(404, "지운 공지가 아닙니다");
+    run("UPDATE notices SET status='sent', deleted_at='', deleted_by=NULL WHERE id=?", d.id); audit(me.id, "공지 되살림", d.title, "");
     return json({ ok: true });
   }
   if (p === "/api/notifs/read" && m === "POST") {
@@ -1197,6 +1213,16 @@ export async function handle(req: Request, url: URL): Promise<Response> {
     if (what === "leaves" && m === "POST") { const s = dOrNull(body.start); if (!s) err(400, "시작일"); run("INSERT INTO leaves(user_id,start,end) VALUES(?,?,?)", Number(body.user_id), s, dOrNull(body.end)); audit(me.id, "휴직 추가", String(body.user_id), body); return json({ ok: true }); }
     if (what === "leaves" && m === "PUT") { run("UPDATE leaves SET start=?, end=? WHERE id=?", dOrNull(body.start), dOrNull(body.end), Number(body.id)); audit(me.id, "휴직 수정", String(body.id), body); return json({ ok: true }); }
     if (what === "holidays" && m === "GET") return json(q("SELECT * FROM holidays ORDER BY date"));
+    // 0.8.6: 기본 목록으로 한 해 공휴일 한 번에 넣기 (이미 있는 날은 그대로 둠)
+    if (what === "holidays/preset" && m === "GET") {
+      return json(Object.keys(KR_HOLIDAYS).sort().map(y => ({ year: y, list: KR_HOLIDAYS[y].map(([date, name]) => { const cur = q1("SELECT name FROM holidays WHERE date=?", date); return { date, name, has: !!cur, cur: cur?.name || "" }; }) })));
+    }
+    if (what === "holidays/preset" && m === "POST") {
+      const y = String(body.year || ""), L = KR_HOLIDAYS[y]; if (!L) err(400, "그 해의 기본 목록이 없습니다");
+      let added = 0;
+      db.transaction(() => { for (const [date, name] of L) added += Number(run("INSERT OR IGNORE INTO holidays(date,name) VALUES(?,?)", date, name).changes || 0); })();
+      audit(me.id, "공휴일 한 번에 넣기", y, { 추가: added, 이미있음: L.length - added }); return json({ ok: true, added, skipped: L.length - added });
+    }
     if (what === "settings" && m === "PUT") {
       const allowed: Record<string, [number, number]> = { day_hours: [1, 24], early_hours: [0, 8], unit: [0.25, 1], over: [0.5, 3], fit: [0.5, 2], lhi: [0, 2], llo: [0, 2], soon_days: [0, 60], done_keep_days: [0, 365] };
       for (const [k, v] of Object.entries(body)) {
@@ -1328,3 +1354,17 @@ export async function handle(req: Request, url: URL): Promise<Response> {
   err(404, "없는 주소입니다");
   return json({});
 }
+
+// 0.8.6: 12월에 다음 해 공휴일이 비어 있으면 마스터에게 한 번 알림 (1월 1일만 있으면 비어 있는 것으로 봄)
+export function holidayRemind() {
+  const t = today(); if (t.slice(5, 7) !== "12") return "";
+  const ny = String(Number(t.slice(0, 4)) + 1), key = `holiday_remind_${ny}`;
+  if (getSetting(key, "")) return "";
+  const n = q1("SELECT COUNT(*) n FROM holidays WHERE date LIKE ? AND date<>?", `${ny}-%`, `${ny}-01-01`).n;
+  if (n > 0) return "";
+  const ms = q("SELECT id FROM users WHERE role='master' AND active=1").map((u: any) => u.id);
+  if (!ms.length) return "";
+  notify(ms, "알림", KR_HOLIDAYS[ny] ? `${ny}년 공휴일이 비어 있습니다 · 기준정보 > 공휴일에서 [${ny}년 공휴일 한 번에 넣기]를 눌러 주세요` : `${ny}년 공휴일이 비어 있습니다 · 기준정보 > 공휴일에서 직접 넣어 주세요 (다음 업데이트에 기본 목록이 들어갑니다)`, "#/master/h");
+  setSetting(key, t); return ny;
+}
+

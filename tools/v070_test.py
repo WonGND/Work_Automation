@@ -91,7 +91,7 @@ al = lead.req("GET", "/api/notices")[1]
 check("팀장 지난 공지 = 전체 + 받는 사람 표시", len(al["list"]) == 3 and al["list"][0]["target_label"].startswith("개인: ") and al["list"][0]["recv_n"] == 2, [(n["title"], n.get("target_label")) for n in al["list"]])
 check("공지 본문 2000자 제한", lead.req("POST", "/api/notices", {"title": "긴", "body": "가" * 3000, "target": {"users": [oth_u["id"]]}})[0] == 200 and len(db.execute("SELECT body FROM notices WHERE title='긴'").fetchone()[0]) == 2000)
 st, d = adm.req("DELETE", f"/api/notices/{al['list'][0]['id']}")
-check("보낸 공지는 지울 수 없음", st == 400, d)
+check("보낸 공지 지우기 됨 (0.8.6부터 · 숨김)", st == 200, d)
 check("공지가 변경 기록에 남음", db.execute("SELECT COUNT(*) FROM audit WHERE action='공지 보냄'").fetchone()[0] == 3)
 for s in (mem, mem2, oth, pl, lead, adm): s.req("POST", "/api/notifs/ack", {"ids": [x["id"] for x in pops(s)]})
 check("확인하면 안 뜸", pops(mem) == [] and pops(oth) == [])

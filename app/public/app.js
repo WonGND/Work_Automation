@@ -572,6 +572,7 @@ async function route() {
     if (hs === "#/registry") return pageIssues("all");
     if ((m = hs.match(/^#\/people(?:\/(\d+)(?:\/(mine|recv|given))?)?$/))) return pagePeople(m[1] ? Number(m[1]) : 0, m[2] || "");
     if (hs === "#/master") return pageMaster();
+    if (hs.startsWith("#/master/")) { sessionStorage.setItem("mtab", hs.split("/")[2] || "g"); return pageMaster(); }   // 0.8.6: 알림에서 탭 바로 열기
     if (hs === "#/admin") return pageAdmin();
     if (hs === "#/requests") return pageRequests();
     if (hs === "#/notices") return pageNotices();
@@ -1625,7 +1626,8 @@ async function pageNotices() {
   const d = await api("GET", "/api/notices");
   const item = n => h("div", { class: "card notice" + (n.kind === "버전" ? " ver" : "") },
     h("div", { class: "row" }, h("span", { class: "pop-ic" }, n.kind === "버전" ? "⬆" : "📢"), h("b", { class: "nt-ttl" }, n.title), n.kind === "버전" ? badge("", "업데이트 안내") : "", h("div", { class: "spacer" }),
-      h("span", { class: "muted small" }, `${n.from_name || ""} · ${(n.sent_at || n.created || "").slice(0, 16)}`)),
+      h("span", { class: "muted small" }, `${n.from_name || ""} · ${(n.sent_at || n.created || "").slice(0, 16)}`),
+      n.canDel ? h("button", { class: "btn sm danger", style: "margin-left:8px", onclick: async () => { if (!(await confirmBox(`'${n.title}' 공지를 지웁니다.\n받은 사람 목록에서도 사라집니다. (마스터가 '지운 공지'에서 되살릴 수 있습니다)`))) return; try { await api("DELETE", `/api/notices/${n.id}`); toast("공지를 지웠습니다"); pageNotices(); } catch (e) { toast(e.message, true); } } }, "삭제") : ""),
     n.body ? h("div", { class: "pre nt-body" }, n.body) : "",
     d.canSend && n.target_label ? h("div", { class: "muted small", style: "margin-top:6px" }, `받는 사람: ${n.target_label.length > 90 ? n.target_label.slice(0, 90) + "…" : n.target_label} (${n.recv_n}명)`) : "");
   const draft = n => h("div", { class: "card notice draft" },
@@ -1633,11 +1635,17 @@ async function pageNotices() {
       h("button", { class: "btn pri sm", onclick: () => noticeForm(n, pageNotices) }, "고쳐서 배포"),
       h("button", { class: "btn sm danger", onclick: async () => { if (!(await confirmBox("이 초안을 버립니다. 팀원에게는 이번 버전 안내가 가지 않습니다."))) return; try { await api("DELETE", `/api/notices/${n.id}`); toast("초안을 버렸습니다"); pageNotices(); } catch (e) { toast(e.message, true); } } }, "버리기")),
     h("div", { class: "pre nt-body" }, n.body));
+  // 0.8.6: 30일 지난 업데이트 안내는 접어 둠
+  const cut = addDays(M.today, -30), isOld = n => n.kind === "버전" && (n.sent_at || n.created || "").slice(0, 10) < cut;
+  const main = d.list.filter(n => !isOld(n)), oldVer = d.list.filter(isOld);
   app().replaceChildren(h("div", { class: "row page-hd" }, h("h1", {}, "공지", h("span", { class: "sub" }, d.canSend ? `보낸 공지 전체 ${d.list.length}건` : `받은 공지 ${d.list.length}건`)), h("div", { class: "spacer" }),
       d.canSend ? h("button", { class: "btn pri", onclick: () => noticeForm(null, pageNotices) }, "+ 공지 쓰기") : ""),
-    h("div", { class: "help" }, d.canSend ? "공지는 마스터 · 팀장이 전체 · 파트별 · 개인별로 보냅니다. 받는 사람 화면 가운데에 팝업으로 뜨고 '확인'을 눌러야 닫힙니다. 보낸 공지는 여기에 계속 남습니다." : "받은 공지가 여기에 계속 남습니다."),
+    h("div", { class: "help" }, d.canSend ? "공지는 마스터 · 팀장이 전체 · 파트별 · 개인별로 보냅니다. 받는 사람 화면 가운데에 팝업으로 뜨고 '확인'을 눌러야 닫힙니다. 보낸 공지는 여기에 남고, 보낸 사람 · 마스터가 [삭제]로 지울 수 있습니다." : "받은 공지가 여기에 계속 남습니다."),
     ...d.drafts.map(draft),
-    ...(d.list.length ? d.list.map(item) : [h("div", { class: "card muted" }, "공지가 없습니다.")]));
+    ...(main.length ? main.map(item) : [h("div", { class: "card muted" }, "공지가 없습니다.")]),
+    oldVer.length ? foldable("nt-oldver", `지난 업데이트 안내 (${oldVer.length}) · 30일 지남`, oldVer.map(item), false) : "",
+    (d.deleted || []).length ? foldable("nt-del", `지운 공지 (${d.deleted.length}) · 마스터만 보임`, d.deleted.map(n => h("div", { class: "card notice", style: "opacity:.75" }, h("div", { class: "row" }, h("b", {}, n.title), h("span", { class: "muted small", style: "margin-left:8px" }, `${n.from_name || ""} · ${(n.sent_at || "").slice(0, 10)} 보냄 · ${(n.deleted_at || "").slice(0, 10)} ${n.del_name || ""} 지움`), h("div", { class: "spacer" }),
+      h("button", { class: "btn sm", onclick: async () => { try { await api("POST", `/api/notices/${n.id}/restore`); toast("되살렸습니다"); pageNotices(); } catch (e) { toast(e.message, true); } } }, "되살리기")))), false) : "");
 }
 async function pageRequests() {
   const box = sessionStorage.getItem("rbox") || "in";
@@ -1967,10 +1975,28 @@ async function pageMaster() {
       h("div", { class: "help" }, "관리를 끄면 모델 고르기와 업무로드 모델 칸에서 빠지고 이 목록에는 남습니다. 삭제는 이 목록에서도 숨깁니다 (실제로 지우지 않음 · 넣은 시간과 이슈는 그대로 · '삭제한 모델 보기'에서 되살리기)."));
   }
   if (tab === "h") {
-    const list = await api("GET", "/api/master/holidays");
-    const d = dateInput(""), n = h("input", { class: "inp", placeholder: "명칭", style: "max-width:220px" });
-    body.append(h("div", { class: "row", style: "margin-bottom:8px" }, d, n, h("button", { class: "btn pri", onclick: async () => { try { await api("POST", "/api/master/holidays", { date: d.value, name: n.value }); pageMaster(); } catch (e) { toast(e.message, true); } } }, "추가")),
-      h("div", { class: "tbl", style: "max-width:520px" }, h("table", {}, h("tbody", {}, list.map(x => h("tr", {}, h("td", {}, x.date), h("td", {}, x.name), h("td", {}, h("button", { class: "btn sm danger", onclick: async () => { await api("DELETE", "/api/master/holidays", { date: x.date }); pageMaster(); } }, "빼기"))))))));
+    const [list, presets] = await Promise.all([api("GET", "/api/master/holidays"), api("GET", "/api/master/holidays/preset")]);
+    const d = dateInput(""), n = h("input", { class: "inp", placeholder: "명칭 (예: 임시공휴일 · 회사 휴무)", style: "max-width:260px" });
+    const yToday = M.today.slice(0, 4);
+    // 0.8.6: 기본 목록 (월력요항 기준) — 미리 보고 한 번에 넣기 · 이미 있는 날은 그대로
+    const presetBox = presets.filter(p => p.year >= yToday).map(p => {
+      const miss = p.list.filter(x => !x.has);
+      if (!miss.length) return h("div", { class: "muted small", style: "margin-bottom:6px" }, `✓ ${p.year}년 기본 공휴일 ${p.list.length}일이 모두 들어가 있습니다`);
+      return h("div", { class: "row", style: "margin-bottom:8px;gap:8px" }, h("button", { class: "btn pri", onclick: () => {
+          const tb = h("tbody", {}, p.list.map(x => h("tr", { class: x.has ? "muted" : "" }, h("td", {}, x.date + " (" + "일월화수목금토"[new Date(x.date + "T00:00:00Z").getUTCDay()] + ")"), h("td", {}, x.name), h("td", { class: "small" }, x.has ? `이미 있음${x.cur && x.cur !== x.name ? ` · ${x.cur}` : ""}` : "추가"))));
+          modal(`${p.year}년 공휴일 한 번에 넣기`, h("div", {}, h("div", { class: "muted small", style: "margin-bottom:8px" }, `우주항공청 월력요항 기준 (대체공휴일 포함) · 새로 ${miss.length}일 추가 · 이미 있는 날은 그대로 둡니다`), h("div", { class: "tbl", style: "max-height:420px;overflow:auto" }, h("table", {}, tb)), h("div", { class: "help" }, "임시공휴일 · 선거일 · 회사 휴무일은 들어 있지 않습니다. 정해지면 아래에서 직접 추가해 주세요.")),
+            [{ text: `${miss.length}일 넣기`, cls: "pri", fn: async () => { try { const r = await api("POST", "/api/master/holidays/preset", { year: p.year }); toast(`${p.year}년 공휴일 ${r.added}일을 넣었습니다`); pageMaster(); } catch (e) { toast(e.message, true); return false; } } }]);
+        } }, `${p.year}년 공휴일 한 번에 넣기`), h("span", { class: "muted small" }, `기본 목록 ${p.list.length}일 중 ${miss.length}일 비어 있음 · 미리 보고 넣습니다`));
+    });
+    const row = x => h("tr", {}, h("td", { style: "width:150px" }, x.date + " (" + "일월화수목금토"[new Date(x.date + "T00:00:00Z").getUTCDay()] + ")"), h("td", {}, x.name), h("td", {}, h("button", { class: "btn sm danger", onclick: async () => { await api("DELETE", "/api/master/holidays", { date: x.date }); pageMaster(); } }, "빼기")));
+    const years = [...new Set(list.map(x => x.date.slice(0, 4)))].sort().reverse();
+    const yTbl = y => h("div", { class: "tbl", style: "max-width:560px;margin-bottom:10px" }, h("table", { style: "table-layout:fixed;width:100%" }, h("colgroup", {}, h("col", { style: "width:150px" }), h("col", {}), h("col", { style: "width:70px" })), h("tbody", {}, list.filter(x => x.date.startsWith(y)).map(row))));
+    const cur = years.filter(y => y >= yToday), past = years.filter(y => y < yToday);
+    body.append(...presetBox,
+      h("div", { class: "row", style: "margin:4px 0 10px" }, d, n, h("button", { class: "btn", onclick: async () => { try { await api("POST", "/api/master/holidays", { date: d.value, name: n.value }); pageMaster(); } catch (e) { toast(e.message, true); } } }, "직접 추가")),
+      ...cur.sort().map(y => h("div", {}, h("div", { class: "part-hd", style: "max-width:560px" }, `${y}년`, h("span", { class: "muted small" }, ` ${list.filter(x => x.date.startsWith(y)).length}일`)), yTbl(y))),
+      past.length ? foldable("holi-past", `지난 해 (${past.join(" · ")})`, past.map(y => h("div", {}, h("div", { class: "muted small" }, `${y}년`), yTbl(y))), false) : "",
+      h("div", { class: "help" }, "기본 목록은 해마다 말 업데이트에 다음 해가 들어갑니다. 12월에 다음 해 공휴일이 비어 있으면 마스터에게 알림이 한 번 갑니다."));
   }
   if (tab === "l") {
     const list = await api("GET", "/api/master/leaves");
